@@ -1,5 +1,27 @@
 # 更新说明
 
+## v1.1.0
+
+### 存储加密（AES-256-GCM + PBKDF2-HMAC-SHA256）
+- 新增独立密码模块 `src/crypto.cpp`，实现标准 FIPS 197 AES-256-GCM 认证加密与 RFC 2898 PBKDF2-HMAC-SHA256（100,000 次迭代）密钥派生，随机数来自系统 CSPRNG（Windows `BCryptGenRandom` / POSIX `/dev/urandom`），并通过 NIST SP 800-38D 与 RFC 标准测试向量校验。
+- 同时保留并支持三种模式切换：
+  - `Plain`：明文存储（默认，兼容历史目录）
+  - `Hardcoded`：硬编码内置密钥 + AES-256-GCM（支持编译期 `-DYABHU_HARDCODED_KEY=...` 覆盖）
+  - `Password`：自定义口令 + PBKDF2-HMAC-SHA256 + AES-256-GCM（随机 16 字节 Salt 和 12 字节 Nonce，44 字节信封头纳入 GCM AAD 防篡改）
+- 加密同时覆盖 `catalog.ydb` 和 `wal.log`。
+- 新增 `Session::rekey`、`Engine::database_encryption`，CLI 新增 `--encrypt` / `--key` / `--key-env` / `--rekey` / `--new-key` 和 `.rekey` 元命令，GUI 新增「加密设置」弹窗支持解锁和在线转换加密方式。
+
+### 字段类型扩充（4 种 → 10 种）
+- 新增 6 种常用字段类型：
+  - `DECIMAL(p, s)` / `NUMERIC(p, s)`（1..18 位定点数，支持精确加减与 `SUM` 聚合）
+  - `TEXT`（独立长文本类型，最大 16 MiB）
+  - `DATE`（`YYYY-MM-DD`，校验公历与闰年）
+  - `DATETIME` / `TIMESTAMP`（`YYYY-MM-DD HH:MM:SS`）
+  - `BLOB` / `BINARY` / `VARBINARY`（支持 `X'...'` 十六进制字面量）
+  - `JSON`（写入时执行 RFC 8259 语法校验，CLI JSON 输出直接内嵌）
+- 持久化格式升级为 `YABHU002`，向后兼容读取 `YABHU001` 与旧版 `MINIDB01`/`MINIDB02`。
+- `ALTER TABLE`、CSV 导入导出、Qt 建表/设计表对话框、记录录入表单和筛选器均适配全部 10 种类型（日期/时间支持快捷「今天」「此刻」按钮，BLOB 支持选文件导入）。
+
 ## v1.0.0
 
 ### 改名与存储格式

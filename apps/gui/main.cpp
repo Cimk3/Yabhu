@@ -35,7 +35,7 @@ public:
         QTextCharFormat func;
         func.setForeground(QColor(pal.sql_function));
         func.setFontWeight(QFont::DemiBold);
-        static const QRegularExpression fn_re("\\b(COUNT|SUM|AVG|MIN|MAX|BIGINT|INT|INTEGER|DOUBLE|REAL|FLOAT|VARCHAR|TEXT|BOOLEAN|BOOL)\\b", QRegularExpression::CaseInsensitiveOption);
+        static const QRegularExpression fn_re("\\b(COUNT|SUM|AVG|MIN|MAX|BIGINT|INT|INTEGER|SMALLINT|TINYINT|DOUBLE|REAL|FLOAT|DECIMAL|NUMERIC|VARCHAR|CHAR|TEXT|BOOLEAN|BOOL|DATE|DATETIME|TIMESTAMP|BLOB|BINARY|VARBINARY|JSON)\\b", QRegularExpression::CaseInsensitiveOption);
         matches = fn_re.globalMatch(text);
         while (matches.hasNext()) {
             const auto m = matches.next();
@@ -176,9 +176,10 @@ struct TaskOutput {
 
 class MainWindow final : public QMainWindow {
 public:
-    explicit MainWindow(QString root) {
+    explicit MainWindow(QString root, yabhu::EncryptionConfig encryption = {})
+        : pending_encryption_(std::move(encryption)) {
         setObjectName("mainWindow");
-        setWindowTitle(QStringLiteral("Yabhu · 现代数据库工作台"));
+        setWindowTitle(QStringLiteral("Yabhu · 数据库工作台"));
         resize(1360, 860);
         setMinimumSize(980, 620);
         build_ui();
@@ -212,13 +213,14 @@ protected:
 private:
     std::unique_ptr<yabhu::Engine> engine_;
     std::unique_ptr<yabhu::Session> session_;
+    yabhu::EncryptionConfig pending_encryption_;
     Catalog catalog_;
     std::thread worker_;
     std::atomic_bool cancel_{false};
     bool running_{false}, closing_{false};
 
     QToolBar* toolbar_{nullptr};
-    QAction *choose_dir_{nullptr}, *new_db_{nullptr}, *new_table_{nullptr}, *refresh_{nullptr};
+    QAction *choose_dir_{nullptr}, *new_db_{nullptr}, *new_table_{nullptr}, *refresh_{nullptr}, *encrypt_act_{nullptr};
     QAction *begin_{nullptr}, *commit_{nullptr}, *rollback_{nullptr};
     QAction *show_sql_{nullptr}, *stop_{nullptr}, *toggle_theme_{nullptr}, *tx_badge_action_{nullptr};
     QAction *menu_theme_action_{nullptr}, *menu_log_action_{nullptr};
@@ -231,7 +233,7 @@ private:
 
     QTabWidget *workspace_{nullptr}, *sql_results_{nullptr};
     QWidget *home_{nullptr}, *sql_workbench_{nullptr};
-    QLabel *home_root_label_{nullptr}, *stat_db_{nullptr}, *stat_tables_{nullptr}, *stat_tx_{nullptr};
+    QLabel *home_root_label_{nullptr}, *stat_db_{nullptr}, *stat_tables_{nullptr}, *stat_tx_{nullptr}, *stat_enc_{nullptr};
     QPushButton *home_card_db_{nullptr}, *home_card_table_{nullptr}, *home_card_sql_{nullptr};
     QPushButton *execute_sql_btn_{nullptr}, *open_sql_btn_{nullptr}, *save_sql_btn_{nullptr}, *clear_sql_btn_{nullptr};
     QPlainTextEdit *editor_{nullptr}, *messages_{nullptr};
@@ -248,6 +250,8 @@ private:
         connect(open_dir_act, &QAction::triggered, this, [this] { pick_directory(); });
         auto* new_db_act = file_menu->addAction(QStringLiteral("新建数据库…"));
         connect(new_db_act, &QAction::triggered, this, [this] { create_database(); });
+        auto* enc_menu_act = file_menu->addAction(QStringLiteral("存储加密设置…"));
+        connect(enc_menu_act, &QAction::triggered, this, [this] { configure_encryption(); });
         file_menu->addSeparator();
         auto* open_sql_act = file_menu->addAction(QStringLiteral("打开 SQL 文件…"));
         connect(open_sql_act, &QAction::triggered, this, [this] { open_sql_file(); });
@@ -269,9 +273,9 @@ private:
         auto* about = help_menu->addAction(QStringLiteral("关于 Yabhu"));
         connect(about, &QAction::triggered, this, [this] {
             QMessageBox::about(this, QStringLiteral("关于 Yabhu"),
-                QStringLiteral("Yabhu 1.0.0 现代关系数据库工作台\n\n"
-                               "图形化对象管理、表结构设计、数据编辑、CSV 导入导出与 SQL 查询工作台共用同一存储与事务内核。\n"
-                               "支持浅色 / 深色双主题切换，并兼容读取历史 MiniDB 数据目录。"));
+                QStringLiteral("Yabhu 1.1.0 关系数据库工作台\n\n"
+                               "支持 10 种字段类型（BIGINT/DOUBLE/DECIMAL/VARCHAR/TEXT/BOOLEAN/DATE/DATETIME/BLOB/JSON）、\n"
+                               "可视化修改表结构、CSV 导入导出，以及明文 / 硬编码密钥 / 口令 AES-256-GCM 存储加密。"));
         });
 
         // ==================== Top Modern Toolbar ====================
@@ -320,6 +324,7 @@ private:
 
         new_table_ = add_act(QStringLiteral("新建表"), "newTable", [this] { create_table(); });
         refresh_ = add_act(QStringLiteral("刷新"), "refreshCatalog", [this] { run_task(QStringLiteral("刷新对象"), [](TaskOutput&) {}, {}, true); });
+        encrypt_act_ = add_act(QStringLiteral("加密设置"), "encryptionSettings", [this] { configure_encryption(); });
         toolbar_->addSeparator();
 
         begin_ = add_act(QStringLiteral("开始事务"), "beginTransaction", [this] { transaction("BEGIN"); });
@@ -578,6 +583,7 @@ private:
         make_stat(QStringLiteral("当前数据库"), stat_db_);
         make_stat(QStringLiteral("数据表数量"), stat_tables_);
         make_stat(QStringLiteral("事务状态"), stat_tx_);
+        make_stat(QStringLiteral("存储加密"), stat_enc_);
         lay->addLayout(stats_row);
 
         // Quick action cards
@@ -779,6 +785,7 @@ private:
         new_db_->setIcon(tm.icon(IconKind::DatabasePlus, 16));
         new_table_->setIcon(tm.icon_colored(IconKind::TablePlus, pal.accent, 16));
         refresh_->setIcon(tm.icon(IconKind::Refresh, 16));
+        encrypt_act_->setIcon(tm.icon_colored(IconKind::Key, pal.warning, 16));
         begin_->setIcon(tm.icon(IconKind::Play, 15));
         commit_->setIcon(tm.icon_colored(IconKind::Check, pal.success, 16));
         rollback_->setIcon(tm.icon_colored(IconKind::Undo, pal.warning, 16));
@@ -861,6 +868,7 @@ private:
         catalog.databases = engine_->list_databases();
         catalog.current = session_->current_database();
         catalog.transaction = session_->in_transaction();
+        catalog.encryption_mode = engine_->encryption().mode;
         if (!catalog.current.empty()) {
             for (const auto& table : session_->tables()) {
                 catalog.tables.push_back({table, session_->describe(table), session_->indexes(table)});
@@ -970,6 +978,7 @@ private:
         stat_db_->setText(catalog_.current.empty() ? QStringLiteral("未选择") : q(catalog_.current));
         stat_tables_->setText(QString::number(catalog_.tables.size()));
         stat_tx_->setText(catalog_.transaction ? QStringLiteral("事务进行中") : QStringLiteral("自动提交"));
+        stat_enc_->setText(encryption_mode_label(catalog_.encryption_mode));
 
         tree_->clear();
         for (const auto& database : catalog_.databases) {
@@ -982,7 +991,7 @@ private:
                 node->setData(0, Qt::UserRole, "table");
                 node->setData(0, Qt::UserRole + 1, q(table.name));
                 for (const auto& c : table.columns) {
-                    QString text = q(c.name) + " · " + type_name(c.type);
+                    QString text = q(c.name) + " · " + column_type_display(c);
                     if (c.primary_key) text += QStringLiteral(" · 主键");
                     if (c.auto_increment) text += QStringLiteral(" · 自增");
                     if (!c.references_table.empty())
@@ -1013,17 +1022,55 @@ private:
     }
 
     void open_engine(const QString& path) {
-        run_task(QStringLiteral("打开数据目录"), [this, path](TaskOutput&) {
+        const auto enc = pending_encryption_;
+        run_task(QStringLiteral("打开数据目录"), [this, path, enc](TaskOutput&) {
             if (session_ && session_->in_transaction()) throw yabhu::DbError("Commit or rollback the transaction before changing directory");
             if (engine_ && std::filesystem::weakly_canonical(std::filesystem::u8path(utf8(path))) == engine_->data_root()) return;
-            auto engine = std::make_unique<yabhu::Engine>(std::filesystem::u8path(utf8(path)));
+            auto engine = std::make_unique<yabhu::Engine>(std::filesystem::u8path(utf8(path)), enc);
             auto session = std::make_unique<yabhu::Session>(*engine);
             const auto databases = engine->list_databases();
-            if (!databases.empty()) session->execute("USE " + databases.front());
+            if (!databases.empty()) {
+                try { session->execute("USE " + databases.front()); }
+                catch (const std::exception&) {
+                    // Encrypted database cannot be auto-opened until user sets key/mode; keep engine open.
+                    session_.reset();
+                    engine_ = std::move(engine);
+                    session_ = std::move(session);
+                    throw;
+                }
+            }
             session_.reset();
             engine_ = std::move(engine);
             session_ = std::move(session);
         });
+    }
+
+    void configure_encryption() {
+        if (running_ || !engine_) return;
+        const bool has_db = !catalog_.current.empty();
+        auto* dialog = new EncryptionDialog(catalog_.encryption_mode, has_db, this);
+        QPointer<EncryptionDialog> guard(dialog);
+        const auto current_db = catalog_.current;
+        dialog->on_apply = [this, guard, current_db](yabhu::EncryptionConfig cfg, bool rekey) {
+            guard->set_busy(true);
+            pending_encryption_ = cfg;
+            run_task(rekey ? QStringLiteral("转换数据库加密") : QStringLiteral("更新加密配置"),
+                     [this, cfg, rekey, current_db](TaskOutput& out) {
+                if (rekey) {
+                    require_context(current_db);
+                    out.results.push_back(session_->rekey(cfg));
+                    out.message = QStringLiteral("已按「%1」重写当前数据库。").arg(encryption_mode_label(cfg.mode));
+                } else {
+                    engine_->set_encryption(cfg);
+                    if (session_->current_database().empty()) {
+                        const auto dbs = engine_->list_databases();
+                        if (!dbs.empty()) session_->execute("USE " + dbs.front());
+                    }
+                    out.message = QStringLiteral("已切换加密模式为「%1」。").arg(encryption_mode_label(cfg.mode));
+                }
+            }, [this, guard](const TaskOutput&, const QString& error) { finish_form(guard, error); }, true);
+        };
+        dialog->open();
     }
 
     void use_database(std::string name, std::function<void()> after = {}) {
@@ -1400,17 +1447,24 @@ int main(int argc, char** argv) {
     yabhu_gui::configure_application_font();
 
     QString data = QDir::current().absoluteFilePath("data");
+    QString encrypt_mode = "plain";
+    QString key;
     const auto args = QCoreApplication::arguments();
     for (int i = 1; i + 1 < args.size(); ++i) {
         if (args[i] == "--data") data = args[i + 1];
+        else if (args[i] == "--encrypt") encrypt_mode = args[i + 1].toLower();
+        else if (args[i] == "--key") key = args[i + 1];
         else if (args[i] == "--theme") {
             const auto mode = args[i + 1].toLower();
             if (mode == "dark") yabhu_gui::ThemeManager::instance().set_mode(yabhu_gui::ThemeMode::Dark, false);
             else if (mode == "light") yabhu_gui::ThemeManager::instance().set_mode(yabhu_gui::ThemeMode::Light, false);
         }
     }
+    yabhu::EncryptionConfig enc;
+    if (encrypt_mode == "hardcoded") enc = yabhu::EncryptionConfig::hardcoded();
+    else if (encrypt_mode == "password" && !key.isEmpty()) enc = yabhu::EncryptionConfig::with_password(yabhu_gui::utf8(key));
 
-    MainWindow window(data);
+    MainWindow window(data, enc);
     window.show();
     if (args.contains("--smoke-test")) QTimer::singleShot(500, &app, &QCoreApplication::quit);
     return QApplication::exec();

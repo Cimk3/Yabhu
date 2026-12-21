@@ -136,4 +136,69 @@ TEST_CASE(engine_alter_default_autoincrement_and_sql_extensions) {
     EXPECT(session.execute("SELECT id FROM goods").rows[0][0].integer == 1);
 }
 
+TEST_CASE(engine_encryption_modes_and_new_types) {
+    TempDb temp;
+    {
+        Engine engine(temp.path, EncryptionConfig::with_password("strong-pass-123"));
+        Session session(engine);
+        session.execute("CREATE DATABASE vault");
+        session.execute("USE vault");
+        session.execute(
+            "CREATE TABLE ledger ("
+            "id BIGINT PRIMARY KEY AUTO_INCREMENT, "
+            "amount DECIMAL(12, 2) NOT NULL, "
+            "day DATE, "
+            "created_at DATETIME, "
+            "note TEXT, "
+            "raw BLOB, "
+            "meta JSON)");
+        session.execute(
+            "INSERT INTO ledger (amount, day, created_at, note, raw, meta) VALUES "
+            "(0.10, '2026-12-20', '2026-12-20 09:00:00', 'SECRET_PLAINTEXT_CHECK', X'DEADBEEF', '{\"tag\":\"ok\"}'), "
+            "(0.20, '2026-12-21', '2026-12-21 15:30:00', 'second entry', X'00FF', '[1,2,3]')");
+        // Exact decimal SUM: 0.10 + 0.20 == 0.30 (not 0.30000000000000004!)
+        EXPECT(session.execute("SELECT SUM(amount) FROM ledger").rows[0][0].to_string() == "0.30");
+        EXPECT(session.execute("SELECT id FROM ledger WHERE day >= '2026-12-21'").rows.size() == 1);
+        EXPECT(session.execute("SELECT raw FROM ledger WHERE id = 1").rows[0][0].to_string() == "X'DEADBEEF'");
+    }
+    // Verify ciphertext does NOT leak plaintext string on disk
+    {
+        std::ifstream f(temp.path / "vault" / "catalog.ydb", std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        EXPECT(content.find("SECRET_PLAINTEXT_CHECK") == std::string::npos);
+    }
+    // Wrong password rejected
+    {
+        Engine wrong(temp.path, EncryptionConfig::with_password("wrong-pass"));
+        Session s(wrong);
+        bool failed = false;
+        try { s.execute("USE vault"); } catch (const DbError&) { failed = true; }
+        EXPECT(failed);
+    }
+    // Correct password unlocks, rekey to hardcoded, then rekey to plain
+    {
+        Engine engine(temp.path, EncryptionConfig::with_password("strong-pass-123"));
+        EXPECT(engine.database_encryption("vault") == EncryptionMode::Password);
+        Session s(engine);
+        s.execute("USE vault");
+        EXPECT(s.execute("SELECT COUNT(*) FROM ledger").rows[0][0].integer == 2);
+        s.rekey(EncryptionConfig::hardcoded());
+        EXPECT(engine.database_encryption("vault") == EncryptionMode::Hardcoded);
+    }
+    {
+        Engine engine(temp.path, EncryptionConfig::hardcoded());
+        Session s(engine);
+        s.execute("USE vault");
+        EXPECT(s.execute("SELECT SUM(amount) FROM ledger").rows[0][0].to_string() == "0.30");
+        s.rekey(EncryptionConfig::plain());
+        EXPECT(engine.database_encryption("vault") == EncryptionMode::Plain);
+    }
+    {
+        Engine plain_engine(temp.path);
+        Session s(plain_engine);
+        s.execute("USE vault");
+        EXPECT(s.execute("SELECT note FROM ledger WHERE id = 1").rows[0][0].text == "SECRET_PLAINTEXT_CHECK");
+    }
+}
+
 namespace testfw { void run_engine_tests() {} }

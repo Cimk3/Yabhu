@@ -74,7 +74,7 @@ def test_legacy_minidb_read_and_upgrade_to_yabhu():
     assert rows[0] == [dict(id=7)] and len(rows[1]) == 2, rows
     execute('INSERT INTO t VALUES (8);', '--database', 'legacy')
     assert (DATA / 'legacy/catalog.ydb').read_bytes()[:4] == b'YDBP'
-    assert (DATA / 'legacy/catalog.ydb').read_bytes()[64:72] == b'YABHU001'
+    assert (DATA / 'legacy/catalog.ydb').read_bytes()[64:72] == b'YABHU002'
     result = execute('SELECT id FROM t ORDER BY id;', '--database', 'legacy', '--format', 'json')
     assert json.loads(result.stdout) == [dict(id=7), dict(id=8)]
 
@@ -112,6 +112,24 @@ def test_cross_process_lock():
         holder.communicate(timeout=10)
     execute('SHOW DATABASES;')
 
+def test_encryption_and_extended_types_cli():
+    enc_dir = DATA / 'encrypted_cli'
+    execute("CREATE DATABASE sec; USE sec; CREATE TABLE tx (id BIGINT PRIMARY KEY, amt DECIMAL(10,2), d DATE, dt DATETIME, b BLOB, j JSON); "
+            "INSERT INTO tx VALUES (1, 12.50, '2026-12-21', '2026-12-21 10:00:00', X'ABCD', '{\"k\":1}');",
+            '--encrypt', 'password', '--key', 'my-secret', data=enc_dir)
+    raw = (enc_dir / 'sec/catalog.ydb').read_bytes()
+    assert b'YENC0001' in raw and b'2026-12-21' not in raw, 'encrypted catalog should hide plaintext'
+    bad = run('--database', 'sec', '--encrypt', 'password', '--key', 'wrong', '--execute', 'SELECT * FROM tx;', data=enc_dir)
+    assert bad.returncode != 0, 'wrong password must fail'
+    ok = execute('SELECT amt, d, dt, b, j FROM tx;', '--database', 'sec', '--encrypt', 'password', '--key', 'my-secret', '--format', 'json', data=enc_dir)
+    row = json.loads(ok.stdout)[0]
+    assert row['amt'] == 12.5 and row['d'] == '2026-12-21' and row['b'] == "X'ABCD'" and row['j'] == {'k': 1}, row
+    # Rekey to hardcoded and verify
+    rekey_res = run('--database', 'sec', '--encrypt', 'password', '--key', 'my-secret', '--rekey', 'hardcoded', data=enc_dir)
+    assert rekey_res.returncode == 0, rekey_res.stderr
+    ok2 = execute('SELECT COUNT(*) AS c FROM tx;', '--database', 'sec', '--encrypt', 'hardcoded', '--format', 'json', data=enc_dir)
+    assert json.loads(ok2.stdout) == [{'c': 1}]
+
 def test_errors_return_nonzero():
     result = run('--database', 'test', '--execute', 'SELECT id FROM t LIMIT 1.2;')
     assert result.returncode == 1
@@ -121,7 +139,7 @@ def test_errors_return_nonzero():
 checks = [test_json_types, test_repl_error_recovery, test_repl_incomplete_suffix,
           test_comments_and_eof, test_legacy_minidb_read_and_upgrade_to_yabhu,
           test_unicode_directory_and_table_alignment, test_alter_and_sql_features_cli,
-          test_cross_process_lock, test_errors_return_nonzero]
+          test_encryption_and_extended_types_cli, test_cross_process_lock, test_errors_return_nonzero]
 failed = 0
 for check in checks:
     try:

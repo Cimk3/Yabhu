@@ -47,17 +47,17 @@ static void field(QTableWidget& grid, int r, const QString& name, int type) {
 }
 static void create_table(MainWindow& w, const QString& name, bool student) {
     action(w, "newTable"); auto* d = dialog(w, "createTableDialog"); widget<QLineEdit>(*d, "tableName")->setText(name); auto* grid = widget<QTableWidget>(*d, "fieldGrid");
-    click(*d, "addField"); field(*grid, 1, student ? "name" : "title", 3); dynamic_cast<QSpinBox*>(grid->cellWidget(1, 2))->setValue(80); dynamic_cast<QCheckBox*>(grid->cellWidget(1, 6))->setChecked(true);
+    click(*d, "addField"); field(*grid, 1, student ? "name" : "title", 3); dynamic_cast<QSpinBox*>(grid->cellWidget(1, 2))->setValue(80); dynamic_cast<QCheckBox*>(grid->cellWidget(1, 7))->setChecked(true);
     if (student) {
         click(*d, "addField"); field(*grid, 2, "score", 2);
         click(*d, "addField"); field(*grid, 3, "active", 4);
         click(*d, "addField"); field(*grid, 4, "department_id", 1);
-        auto* parent = dynamic_cast<QComboBox*>(grid->cellWidget(4, 8)); parent->setCurrentText("departments");
-        auto* col = dynamic_cast<QComboBox*>(grid->cellWidget(4, 9)); col->setCurrentText("id");
+        auto* parent = dynamic_cast<QComboBox*>(grid->cellWidget(4, 9)); parent->setCurrentText("departments");
+        auto* col = dynamic_cast<QComboBox*>(grid->cellWidget(4, 10)); col->setCurrentText("id");
         require(col->currentText() == "id", "foreign key target");
         grid->selectRow(4); click(*d, "fieldUp"); click(*d, "fieldDown");
         click(*d, "addField"); click(*d, "removeField");
-        require(grid->rowCount() == 5 && dynamic_cast<QComboBox*>(grid->cellWidget(4, 9))->currentText() == "id", "field reorder and remove preserve FK");
+        require(grid->rowCount() == 5 && dynamic_cast<QComboBox*>(grid->cellWidget(4, 10))->currentText() == "id", "field reorder and remove preserve FK");
         require(d->grab().save(q((screenshots / "gui-create-table.png").u8string())), "create table screenshot");
     }
     save(w, *d); require(!w.findChild<QDialog*>("createTableDialog"), "create table succeeds"); require(data_page(w)->meta().name == utf8(name), "created table opens");
@@ -118,7 +118,7 @@ int main(int argc, char** argv) {
             require(ag->rowCount() == 5, "alter dialog loads existing 5 columns");
             click(*alter, "addField");
             field(*ag, 5, "grade", 3);
-            dynamic_cast<QLineEdit*>(ag->cellWidget(5, 3))->setText("A");
+            dynamic_cast<QLineEdit*>(ag->cellWidget(5, 4))->setText("A");
             save(w, *alter);
             require(!w.findChild<QDialog*>("alterTableDialog"), "alter table succeeds");
             require(page->page().columns.size() == 6 && page->page().rows[0].values[5].text == "A", "added column with default populated on existing rows");
@@ -179,6 +179,43 @@ int main(int argc, char** argv) {
             widget<QLineEdit>(*ren, "objectNameInput")->setText("students");
             save(w, *ren);
             require(page->meta().name == "students", "renamed back cleanly");
+
+            // Test new extended field types (DECIMAL, DATE, DATETIME, TEXT, BLOB, JSON) via GUI table creation & record form
+            action(w, "newTable"); auto* td = dialog(w, "createTableDialog");
+            widget<QLineEdit>(*td, "tableName")->setText("invoices");
+            auto* tg = widget<QTableWidget>(*td, "fieldGrid");
+            click(*td, "addField"); field(*tg, 1, "amount", 6); // DECIMAL
+            click(*td, "addField"); field(*tg, 2, "due_date", 7); // DATE
+            click(*td, "addField"); field(*tg, 3, "payload", 10); // JSON
+            click(*td, "addField"); field(*tg, 4, "sig", 9); // BLOB
+            save(w, *td);
+            auto* inv_page = data_page(w);
+            click(*inv_page, "addRecord"); auto* ir = dialog(w, "recordDialog");
+            value(*ir, "id", "1"); value(*ir, "amount", "128.50"); value(*ir, "due_date", "2026-12-21");
+            value(*ir, "payload", "{\"paid\":true}"); value(*ir, "sig", "X'CAFE'");
+            save(w, *ir);
+            require(inv_page->page().total_rows == 1 && inv_page->page().rows[0].values[1].to_string() == "128.50", "new field types saved via GUI");
+
+            // Test GUI encryption settings: convert to Hardcoded AES-256-GCM, then Password AES-256-GCM, then back to Plain
+            action(w, "encryptionSettings");
+            auto* ed = dialog(w, "encryptionDialog");
+            widget<QComboBox>(*ed, "encryptionMode")->setCurrentIndex(1); // Hardcoded
+            save(w, *ed);
+            require(!w.findChild<QDialog*>("encryptionDialog"), "rekey to hardcoded succeeds");
+            action(w, "encryptionSettings");
+            ed = dialog(w, "encryptionDialog");
+            widget<QComboBox>(*ed, "encryptionMode")->setCurrentIndex(2); // Password
+            widget<QLineEdit>(*ed, "encryptionPassword")->setText("gui-secret-42");
+            save(w, *ed);
+            require(!w.findChild<QDialog*>("encryptionDialog"), "rekey to password succeeds");
+            action(w, "encryptionSettings");
+            ed = dialog(w, "encryptionDialog");
+            widget<QComboBox>(*ed, "encryptionMode")->setCurrentIndex(0); // Back to plain
+            save(w, *ed);
+            require(!w.findChild<QDialog*>("encryptionDialog"), "rekey back to plain succeeds");
+
+            // Switch back to students tab
+            widget<QTabWidget>(w, "workspace")->setCurrentWidget(page); idle(w);
 
             // Drop parent table blocked by FK
             context(w, "departments", "table", QStringLiteral("删除表…")); auto* drop = dialog(w, "nameDialog"); widget<QLineEdit>(*drop, "objectNameInput")->setText("wrong"); click(*drop, "saveForm"); require(!w.property("busy").toBool(), "typed deletion confirmation"); widget<QLineEdit>(*drop, "objectNameInput")->setText("departments"); save(w, *drop); require(!widget<QLabel>(*drop, "formError")->text().isEmpty(), "FK blocks parent drop"); drop->reject(); QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);

@@ -95,7 +95,13 @@ Database deserialize_database(const std::vector<std::uint8_t>& data,
                               const std::filesystem::path& directory);
 void validate_identifier(const std::string& name);
 std::string data_type_name(DataType type);
+std::string format_column_type(const Column& column);
+bool is_numeric_type(DataType type);
+bool is_string_type(DataType type);
+std::int64_t pow10_i64(std::uint8_t exp);
+double decimal_to_double(const Value& value);
 int compare_numbers(const Value& lhs, const Value& rhs);
+bool validate_json(const std::string& text);
 bool like_match(const std::string& text, const std::string& pattern);
 bool contains_icase(const std::string& haystack, const std::string& needle);
 void sync_file(const std::filesystem::path& path);

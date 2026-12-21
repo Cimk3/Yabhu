@@ -1,3 +1,4 @@
+#include "crypto.hpp"
 #include "internal.hpp"
 
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iomanip>
 #include <limits>
 #include <mutex>
 #include <set>
@@ -53,8 +55,9 @@ void append_wal(const Database& database, const std::vector<std::uint8_t>& recor
     }
 }
 
-std::string commit_database(Database& database, DiskManager& disk) {
-    const auto payload = internal::serialize_database(database);
+std::string commit_database(Database& database, DiskManager& disk, const EncryptionConfig& encryption) {
+    const auto plaintext = internal::serialize_database(database);
+    const auto payload = crypto::protect_payload(plaintext, encryption);
     const auto record = wal_record(payload);
     append_wal(database, record); // Durable WAL is the commit point.
     try {
@@ -68,16 +71,16 @@ std::string commit_database(Database& database, DiskManager& disk) {
     return {};
 }
 
-Database load_database(const std::filesystem::path& root, const std::string& name) {
+Database load_database(const std::filesystem::path& root, const std::string& name, const EncryptionConfig& encryption) {
     DiskManager disk;
     internal::validate_identifier(name);
     const auto directory = root / name;
-    std::vector<std::uint8_t> payload;
+    std::vector<std::uint8_t> raw_payload;
     std::exception_ptr catalog_error;
     const auto primary_catalog = directory / "catalog.ydb";
     const auto legacy_catalog = directory / "catalog.mdb";
     const auto catalog_path = std::filesystem::exists(primary_catalog) ? primary_catalog : legacy_catalog;
-    try { payload = disk.read_paged(catalog_path); }
+    try { raw_payload = disk.read_paged(catalog_path); }
     catch (...) { catalog_error = std::current_exception(); }
     const auto wal = directory / "wal.log";
     if (std::filesystem::exists(wal)) {
@@ -101,8 +104,9 @@ Database load_database(const std::filesystem::path& root, const std::string& nam
             if (!in.read(reinterpret_cast<char*>(candidate.data()), static_cast<std::streamsize>(size))) break;
             if (DiskManager::checksum(candidate.data(), candidate.size()) != checksum)
                 throw DbError("Write-ahead log checksum mismatch");
-            internal::deserialize_database(candidate, directory);
-            payload = std::move(candidate);
+            const auto plain = crypto::unprotect_payload(candidate, encryption);
+            internal::deserialize_database(plain, directory);
+            raw_payload = std::move(candidate);
             recovered = true;
             valid_end += 20 + size;
         }
@@ -111,15 +115,16 @@ Database load_database(const std::filesystem::path& root, const std::string& nam
         if (recovered) {
             catalog_error = nullptr;
             try {
-                disk.write_paged_atomic(primary_catalog, payload);
-                internal::write_file_atomic(wal, wal_record(payload));
+                disk.write_paged_atomic(primary_catalog, raw_payload);
+                internal::write_file_atomic(wal, wal_record(raw_payload));
                 std::error_code ec;
                 std::filesystem::remove(legacy_catalog, ec);
             } catch (const std::exception&) { /* Valid committed WAL remains the recovery source. */ }
         }
     }
     if (catalog_error) std::rethrow_exception(catalog_error);
-    return internal::deserialize_database(payload, directory);
+    const auto plaintext = crypto::unprotect_payload(raw_payload, encryption);
+    return internal::deserialize_database(plaintext, directory);
 }
 
 Table& table(Database& database, const std::string& name) {
@@ -129,14 +134,60 @@ Table& table(Database& database, const std::string& name) {
 }
 
 Value coerce(Value value, const Column& column) {
-    if (value.is_null) { value.type = column.type; return value; }
-    if (column.type == DataType::Double && value.type == DataType::Int) {
-        value = Value::double_value(static_cast<double>(value.integer));
+    if (value.is_null) { value.type = column.type; value.scale = column.decimal_scale; return value; }
+    switch (column.type) {
+        case DataType::Int:
+            if (value.type != DataType::Int) throw DbError("Type mismatch for column " + column.name);
+            return value;
+        case DataType::Double:
+            if (value.type == DataType::Int) return Value::double_value(static_cast<double>(value.integer));
+            if (value.type == DataType::Decimal) return Value::double_value(internal::decimal_to_double(value));
+            if (value.type != DataType::Double) throw DbError("Type mismatch for column " + column.name);
+            return value;
+        case DataType::Decimal:
+            if (value.type == DataType::Int)
+                return Value::parse_decimal(std::to_string(value.integer), column.decimal_precision, column.decimal_scale);
+            if (value.type == DataType::Double) {
+                std::ostringstream out;
+                out << std::fixed << std::setprecision(std::min<int>(18, column.decimal_scale + 2)) << value.floating;
+                return Value::parse_decimal(out.str(), column.decimal_precision, column.decimal_scale);
+            }
+            if (value.type == DataType::Decimal)
+                return Value::parse_decimal(value.to_string(), column.decimal_precision, column.decimal_scale);
+            if (value.type == DataType::VarChar || value.type == DataType::Text)
+                return Value::parse_decimal(value.text, column.decimal_precision, column.decimal_scale);
+            throw DbError("Type mismatch for column " + column.name);
+        case DataType::VarChar:
+            if (value.type != DataType::VarChar && value.type != DataType::Text)
+                throw DbError("Type mismatch for column " + column.name);
+            if (value.text.size() > column.varchar_length)
+                throw DbError("Value exceeds VARCHAR length for column " + column.name);
+            return Value::string_value(std::move(value.text));
+        case DataType::Text:
+            if (value.type != DataType::VarChar && value.type != DataType::Text)
+                throw DbError("Type mismatch for column " + column.name);
+            return Value::text_value(std::move(value.text));
+        case DataType::Boolean:
+            if (value.type != DataType::Boolean) throw DbError("Type mismatch for column " + column.name);
+            return value;
+        case DataType::Date:
+            if (value.type == DataType::Date) return value;
+            if (value.type == DataType::VarChar || value.type == DataType::Text) return Value::parse_date(value.text);
+            throw DbError("Type mismatch for column " + column.name);
+        case DataType::DateTime:
+            if (value.type == DataType::DateTime) return value;
+            if (value.type == DataType::Date) return Value::datetime_value(value.integer * 86400LL);
+            if (value.type == DataType::VarChar || value.type == DataType::Text) return Value::parse_datetime(value.text);
+            throw DbError("Type mismatch for column " + column.name);
+        case DataType::Blob:
+            if (value.type != DataType::Blob) throw DbError("Type mismatch for column " + column.name);
+            return Value::blob_value(std::move(value.text));
+        case DataType::Json:
+            if (value.type == DataType::Json) return value;
+            if (value.type == DataType::VarChar || value.type == DataType::Text) return Value::json_value(std::move(value.text));
+            throw DbError("Type mismatch for column " + column.name);
     }
-    if (value.type != column.type) throw DbError("Type mismatch for column " + column.name);
-    if (column.type == DataType::VarChar && value.text.size() > column.varchar_length)
-        throw DbError("Value exceeds VARCHAR length for column " + column.name);
-    return value;
+    throw DbError("Type mismatch for column " + column.name);
 }
 
 std::string trim_ascii(const std::string& s) {
@@ -152,10 +203,21 @@ Value convert_value_for_column(const Value& value, const Column& target) {
     if (target.type == DataType::VarChar) {
         return coerce(Value::string_value(value.to_string()), target);
     }
+    if (target.type == DataType::Text) {
+        return Value::text_value(value.to_string());
+    }
+    if (target.type == DataType::Decimal) {
+        if (value.type == DataType::Int || value.type == DataType::Double ||
+            value.type == DataType::VarChar || value.type == DataType::Text)
+            return coerce(value, target);
+        if (value.type == DataType::Boolean)
+            return Value::parse_decimal(value.boolean ? "1" : "0", target.decimal_precision, target.decimal_scale);
+    }
     if (target.type == DataType::Double) {
         if (value.type == DataType::Int) return Value::double_value(static_cast<double>(value.integer));
+        if (value.type == DataType::Decimal) return Value::double_value(internal::decimal_to_double(value));
         if (value.type == DataType::Boolean) return Value::double_value(value.boolean ? 1.0 : 0.0);
-        if (value.type == DataType::VarChar) {
+        if (value.type == DataType::VarChar || value.type == DataType::Text) {
             const auto trimmed = trim_ascii(value.text);
             if (trimmed.empty()) throw DbError("Cannot convert empty string to DOUBLE for column " + target.name);
             try {
@@ -170,13 +232,19 @@ Value convert_value_for_column(const Value& value, const Column& target) {
     }
     if (target.type == DataType::Int) {
         if (value.type == DataType::Boolean) return Value::integer_value(value.boolean ? 1 : 0);
+        if (value.type == DataType::Decimal) {
+            const auto d = internal::pow10_i64(value.scale);
+            if (value.integer % d != 0)
+                throw DbError("Cannot convert non-integral DECIMAL to BIGINT for column " + target.name);
+            return Value::integer_value(value.integer / d);
+        }
         if (value.type == DataType::Double) {
             if (!std::isfinite(value.floating) || std::trunc(value.floating) != value.floating ||
                 value.floating < -9223372036854775808.0 || value.floating >= 9223372036854775808.0)
                 throw DbError("Cannot convert non-integral DOUBLE to BIGINT for column " + target.name);
             return Value::integer_value(static_cast<std::int64_t>(value.floating));
         }
-        if (value.type == DataType::VarChar) {
+        if (value.type == DataType::VarChar || value.type == DataType::Text) {
             const auto trimmed = trim_ascii(value.text);
             if (trimmed.empty()) throw DbError("Cannot convert empty string to BIGINT for column " + target.name);
             try {
@@ -195,22 +263,43 @@ Value convert_value_for_column(const Value& value, const Column& target) {
             if (value.integer == 1) return Value::boolean_value(true);
             throw DbError("Cannot convert integer " + std::to_string(value.integer) + " to BOOLEAN for column " + target.name);
         }
-        if (value.type == DataType::VarChar) {
+        if (value.type == DataType::VarChar || value.type == DataType::Text) {
             const auto up = internal::upper(trim_ascii(value.text));
             if (up == "TRUE" || up == "1") return Value::boolean_value(true);
             if (up == "FALSE" || up == "0") return Value::boolean_value(false);
             throw DbError("Cannot convert '" + value.text + "' to BOOLEAN for column " + target.name);
         }
     }
+    if (target.type == DataType::Date) {
+        if (value.type == DataType::DateTime) {
+            std::int64_t days = value.integer / 86400LL;
+            if (value.integer % 86400LL < 0) --days;
+            return Value::date_value(days);
+        }
+        if (value.type == DataType::VarChar || value.type == DataType::Text) return Value::parse_date(value.text);
+    }
+    if (target.type == DataType::DateTime) {
+        if (value.type == DataType::Date) return Value::datetime_value(value.integer * 86400LL);
+        if (value.type == DataType::VarChar || value.type == DataType::Text) return Value::parse_datetime(value.text);
+    }
+    if (target.type == DataType::Blob) {
+        if (value.type == DataType::VarChar || value.type == DataType::Text) return Value::parse_blob_hex(value.text);
+    }
+    if (target.type == DataType::Json) {
+        if (value.type == DataType::VarChar || value.type == DataType::Text) return Value::json_value(value.text);
+    }
     throw DbError("Cannot convert existing values for column " + target.name);
 }
 
 void normalize_column(Column& column) {
     internal::validate_identifier(column.name);
-    if (column.type < DataType::Int || column.type > DataType::Boolean)
+    if (column.type < DataType::Int || column.type > DataType::Json)
         throw DbError("Invalid column type");
     if (column.type == DataType::VarChar && (column.varchar_length == 0 || column.varchar_length > 2147483647))
         throw DbError("Invalid VARCHAR length");
+    if (column.type == DataType::Decimal &&
+        (column.decimal_precision == 0 || column.decimal_precision > 18 || column.decimal_scale > column.decimal_precision))
+        throw DbError("Invalid DECIMAL(precision, scale)");
     if (column.primary_key) column.not_null = column.unique = true;
     if (column.auto_increment) {
         if (column.type != DataType::Int)
@@ -233,11 +322,19 @@ std::string sql_literal(const Value& value) {
     if (value.is_null) return "NULL";
     switch (value.type) {
         case DataType::Int: return std::to_string(value.integer);
-        case DataType::Double: return value.to_string();
+        case DataType::Double:
+        case DataType::Decimal:
+            return value.to_string();
         case DataType::Boolean: return value.boolean ? "TRUE" : "FALSE";
-        case DataType::VarChar: {
+        case DataType::Blob: return value.to_string();
+        case DataType::VarChar:
+        case DataType::Text:
+        case DataType::Date:
+        case DataType::DateTime:
+        case DataType::Json: {
+            const std::string text = value.to_string();
             std::string escaped = "'";
-            for (char c : value.text) {
+            for (char c : text) {
                 if (c == '\'') escaped += "''";
                 else escaped += c;
             }
@@ -253,8 +350,7 @@ std::string format_create_table(const Table& current) {
     out << "CREATE TABLE " << current.name << " (\n";
     for (std::size_t i = 0; i < current.columns.size(); ++i) {
         const auto& c = current.columns[i];
-        out << "    " << c.name << " " << internal::data_type_name(c.type);
-        if (c.type == DataType::VarChar) out << "(" << c.varchar_length << ")";
+        out << "    " << c.name << " " << internal::format_column_type(c);
         if (c.primary_key) out << " PRIMARY KEY";
         else {
             if (c.not_null) out << " NOT NULL";
@@ -275,19 +371,48 @@ std::optional<double> number(const Value& value) {
     if (value.is_null) return std::nullopt;
     if (value.type == DataType::Int) return static_cast<double>(value.integer);
     if (value.type == DataType::Double) return value.floating;
+    if (value.type == DataType::Decimal) return internal::decimal_to_double(value);
     return std::nullopt;
 }
 
 std::optional<int> compare(const Value& lhs, const Value& rhs) {
     if (lhs.is_null || rhs.is_null) return std::nullopt;
-    if ((lhs.type == DataType::Int || lhs.type == DataType::Double) &&
-        (rhs.type == DataType::Int || rhs.type == DataType::Double)) {
+    if (internal::is_numeric_type(lhs.type) && internal::is_numeric_type(rhs.type)) {
         return internal::compare_numbers(lhs, rhs);
     }
+    auto string_like = [](DataType t) { return t == DataType::VarChar || t == DataType::Text || t == DataType::Json; };
+    if (string_like(lhs.type) && string_like(rhs.type)) {
+        return lhs.text < rhs.text ? -1 : (lhs.text > rhs.text ? 1 : 0);
+    }
+    if (lhs.type == DataType::Date && (rhs.type == DataType::VarChar || rhs.type == DataType::Text)) {
+        const auto parsed = Value::parse_date(rhs.text);
+        return lhs.integer < parsed.integer ? -1 : (lhs.integer > parsed.integer ? 1 : 0);
+    }
+    if ((lhs.type == DataType::VarChar || lhs.type == DataType::Text) && rhs.type == DataType::Date) {
+        const auto parsed = Value::parse_date(lhs.text);
+        return parsed.integer < rhs.integer ? -1 : (parsed.integer > rhs.integer ? 1 : 0);
+    }
+    if (lhs.type == DataType::DateTime && (rhs.type == DataType::VarChar || rhs.type == DataType::Text)) {
+        const auto parsed = Value::parse_datetime(rhs.text);
+        return lhs.integer < parsed.integer ? -1 : (lhs.integer > parsed.integer ? 1 : 0);
+    }
+    if ((lhs.type == DataType::VarChar || lhs.type == DataType::Text) && rhs.type == DataType::DateTime) {
+        const auto parsed = Value::parse_datetime(lhs.text);
+        return parsed.integer < rhs.integer ? -1 : (parsed.integer > rhs.integer ? 1 : 0);
+    }
+    if (lhs.type == DataType::Date && rhs.type == DataType::DateTime) {
+        const auto sec = lhs.integer * 86400LL;
+        return sec < rhs.integer ? -1 : (sec > rhs.integer ? 1 : 0);
+    }
+    if (lhs.type == DataType::DateTime && rhs.type == DataType::Date) {
+        const auto sec = rhs.integer * 86400LL;
+        return lhs.integer < sec ? -1 : (lhs.integer > sec ? 1 : 0);
+    }
     if (lhs.type != rhs.type) throw DbError("Cannot compare values of different types");
-    if (lhs.type == DataType::VarChar) return lhs.text < rhs.text ? -1 : (lhs.text > rhs.text ? 1 : 0);
     if (lhs.type == DataType::Boolean) return lhs.boolean == rhs.boolean ? 0 : (lhs.boolean ? 1 : -1);
-    return lhs.integer < rhs.integer ? -1 : (lhs.integer > rhs.integer ? 1 : 0);
+    if (lhs.type == DataType::Date || lhs.type == DataType::DateTime)
+        return lhs.integer < rhs.integer ? -1 : (lhs.integer > rhs.integer ? 1 : 0);
+    return lhs.text < rhs.text ? -1 : (lhs.text > rhs.text ? 1 : 0);
 }
 
 struct DataRow { std::vector<Value> values; std::int64_t rid{0}; };
@@ -313,6 +438,15 @@ std::int64_t checked_mul(std::int64_t l, std::int64_t r) {
     if (l != 0 && r != 0 && ((l > 0 && (r > 0 ? l > hi / r : r < lo / l)) ||
                             (l < 0 && (r > 0 ? l < lo / r : l < hi / r)))) throw DbError("BIGINT overflow");
     return l * r;
+}
+
+Value decimal_add_sub(const Value& lhs, const Value& rhs, bool sub) {
+    const std::uint8_t sa = lhs.type == DataType::Decimal ? lhs.scale : 0;
+    const std::uint8_t sb = rhs.type == DataType::Decimal ? rhs.scale : 0;
+    const std::uint8_t s = std::max(sa, sb);
+    const std::int64_t a = checked_mul(lhs.integer, internal::pow10_i64(static_cast<std::uint8_t>(s - sa)));
+    const std::int64_t b = checked_mul(rhs.integer, internal::pow10_i64(static_cast<std::uint8_t>(s - sb)));
+    return Value::decimal_value(sub ? checked_sub(a, b) : checked_add(a, b), s);
 }
 
 Relation base_relation(const Table& table, const std::string& alias,
@@ -381,10 +515,21 @@ bool contains_aggregate(const ExprPtr& expr) {
 
 std::optional<DataType> bind_expr(const ExprPtr& expr, const Relation& relation, bool aggregates) {
     if (!expr) return std::nullopt;
-    auto numeric = [](std::optional<DataType> t) { return !t || *t == DataType::Int || *t == DataType::Double; };
+    auto numeric = [](std::optional<DataType> t) { return !t || internal::is_numeric_type(*t); };
     auto boolean = [](std::optional<DataType> t) { return !t || *t == DataType::Boolean; };
+    auto string_like = [](std::optional<DataType> t) {
+        return !t || *t == DataType::VarChar || *t == DataType::Text || *t == DataType::Json;
+    };
+    auto temporal = [](std::optional<DataType> t) {
+        return t && (*t == DataType::Date || *t == DataType::DateTime);
+    };
     auto comparable = [&](std::optional<DataType> a, std::optional<DataType> b) {
-        return !a || !b || *a == *b || (numeric(a) && numeric(b));
+        if (!a || !b || *a == *b) return true;
+        if (numeric(a) && numeric(b)) return true;
+        if (string_like(a) && string_like(b)) return true;
+        if (temporal(a) && (temporal(b) || *b == DataType::VarChar || *b == DataType::Text)) return true;
+        if (temporal(b) && (*a == DataType::VarChar || *a == DataType::Text)) return true;
+        return false;
     };
     if (expr->kind == Expr::Kind::Literal) return expr->literal.is_null ? std::nullopt : std::optional<DataType>(expr->literal.type);
     if (expr->kind == Expr::Kind::Column) return relation.types.at(static_cast<std::size_t>(resolve_column(relation, expr->name)));
@@ -437,14 +582,17 @@ std::optional<DataType> bind_expr(const ExprPtr& expr, const Relation& relation,
         return DataType::Boolean;
     }
     if (expr->op == "LIKE") {
-        if ((left && *left != DataType::VarChar) || (right && *right != DataType::VarChar))
+        if (!string_like(left) || !string_like(right))
             throw DbError("LIKE requires string values");
         return DataType::Boolean;
     }
     if (expr->op == "+" || expr->op == "-" || expr->op == "*" || expr->op == "/" || expr->op == "%") {
         if (!numeric(left) || !numeric(right)) throw DbError("Arithmetic requires numeric values");
         if (expr->op == "/") return DataType::Double;
-        return left == DataType::Double || right == DataType::Double ? DataType::Double : DataType::Int;
+        if (left == DataType::Double || right == DataType::Double) return DataType::Double;
+        if (left == DataType::Decimal || right == DataType::Decimal)
+            return (expr->op == "+" || expr->op == "-") ? DataType::Decimal : DataType::Double;
+        return DataType::Int;
     }
     if (!comparable(left, right)) throw DbError("Cannot compare values of different types");
     return DataType::Boolean;
@@ -502,16 +650,22 @@ Value eval_function(const ExprPtr& expr, const Relation& relation,
         }
         return result;
     }
-    const bool floating = std::any_of(values.begin(), values.end(), [](const Value& v) { return v.type == DataType::Double; });
+    const bool has_double = std::any_of(values.begin(), values.end(), [](const Value& v) { return v.type == DataType::Double; });
+    const bool has_decimal = std::any_of(values.begin(), values.end(), [](const Value& v) { return v.type == DataType::Decimal; });
     double sum = 0;
     std::int64_t integer_sum = 0;
+    Value dec_sum = Value::decimal_value(0, 0);
     for (const auto& value : values) {
         if (!number(value)) throw DbError(function + " requires numeric values");
         sum += *number(value);
-        if (function == "SUM" && !floating) integer_sum = checked_add(integer_sum, value.integer);
+        if (function == "SUM" && !has_double) {
+            if (has_decimal) dec_sum = decimal_add_sub(dec_sum, value, false);
+            else integer_sum = checked_add(integer_sum, value.integer);
+        }
     }
     if (function == "AVG") return Value::double_value(sum / static_cast<double>(values.size()));
-    if (floating) return Value::double_value(sum);
+    if (has_double) return Value::double_value(sum);
+    if (has_decimal) return dec_sum;
     return Value::integer_value(integer_sum);
 }
 
@@ -568,6 +722,7 @@ Value eval(const ExprPtr& expr, const Relation& relation, const DataRow& row,
             }
             if (value.is_null) return value;
             if (value.type == DataType::Int) return Value::integer_value(checked_sub(0, value.integer));
+            if (value.type == DataType::Decimal) return Value::decimal_value(checked_sub(0, value.integer), value.scale);
             if (value.type == DataType::Double) return Value::double_value(-value.floating);
             throw DbError("Unary minus requires a numeric value");
         }
@@ -593,7 +748,8 @@ Value eval(const ExprPtr& expr, const Relation& relation, const DataRow& row,
     auto left = eval(expr->left, relation, row, group), right = eval(expr->right, relation, row, group);
     if (expr->op == "LIKE") {
         if (left.is_null || right.is_null) return Value::null(DataType::Boolean);
-        if (left.type != DataType::VarChar || right.type != DataType::VarChar)
+        auto string_like = [](DataType t) { return t == DataType::VarChar || t == DataType::Text || t == DataType::Json; };
+        if (!string_like(left.type) || !string_like(right.type))
             throw DbError("LIKE requires string values");
         const bool matched = internal::like_match(left.text, right.text);
         return Value::boolean_value(expr->negated ? !matched : matched);
@@ -602,7 +758,13 @@ Value eval(const ExprPtr& expr, const Relation& relation, const DataRow& row,
         if (left.is_null || right.is_null) return Value::null(DataType::Double);
         if (!number(left) || !number(right)) throw DbError("Arithmetic requires numeric values");
         if ((expr->op == "/" || expr->op == "%") && *number(right) == 0) throw DbError("Division by zero");
-        const bool floating = left.type == DataType::Double || right.type == DataType::Double || expr->op == "/";
+        if ((left.type == DataType::Decimal || right.type == DataType::Decimal) &&
+            left.type != DataType::Double && right.type != DataType::Double &&
+            (expr->op == "+" || expr->op == "-")) {
+            return decimal_add_sub(left, right, expr->op == "-");
+        }
+        const bool floating = left.type == DataType::Double || right.type == DataType::Double ||
+                              left.type == DataType::Decimal || right.type == DataType::Decimal || expr->op == "/";
         if (floating) {
             const double l = *number(left), r = *number(right);
             if (expr->op == "+") return Value::double_value(l + r);
@@ -715,7 +877,7 @@ QueryResult select(Database* database, const Statement& stmt) {
             } else if (stmt.where->right->kind == Expr::Kind::Column && stmt.where->left->kind == Expr::Kind::Literal) {
                 col_expr = stmt.where->right; lit_expr = stmt.where->left;
             }
-            if (col_expr && lit_expr) {
+            if (col_expr && lit_expr && !lit_expr->literal.is_null) {
                 std::string col_name = col_expr->name;
                 const auto dot = col_name.find('.');
                 bool qualifier_ok = true;
@@ -727,10 +889,12 @@ QueryResult select(Database* database, const Statement& stmt) {
                 }
                 const auto column = qualifier_ok ? from.column_index(col_name) : -1;
                 if (column >= 0) {
+                    const auto& col_def = from.columns[static_cast<std::size_t>(column)];
                     for (const auto& [name, index] : from.indexes) {
                         (void)name;
                         if (from.column_index(index.column) == column &&
-                            lit_expr->literal.type == from.columns[static_cast<std::size_t>(column)].type) {
+                            (lit_expr->literal.type == col_def.type ||
+                             (internal::is_string_type(lit_expr->literal.type) && internal::is_string_type(col_def.type)))) {
                             candidate_rids = index.tree.find(lit_expr->literal.key());
                             break;
                         }
@@ -973,7 +1137,6 @@ void apply_table_alter(Database& database, const std::string& old_name, const st
         source_indices.push_back(old_idx);
     }
 
-    // Reconstruct rows with converted or default/auto_increment values.
     updated.rows.reserve(old_table.rows.size());
     for (const auto& old_row : old_table.rows) {
         Row row;
@@ -1005,16 +1168,14 @@ void apply_table_alter(Database& database, const std::string& old_name, const st
         updated.rows.push_back(std::move(row));
     }
 
-    // Retain non-constraint user indexes whose column still exists; update column name if renamed.
     for (auto& [idx_key, index] : old_table.indexes) {
         if (index.constraint_owned) continue;
         auto ren = renamed_columns.find(internal::lower(index.column));
-        if (ren == renamed_columns.end()) continue; // Column was dropped.
+        if (ren == renamed_columns.end()) continue;
         index.column = ren->second;
         updated.indexes.emplace(idx_key, std::move(index));
     }
 
-    // Recreate constraint-owned indexes for PK and UNIQUE columns.
     for (const auto& column : updated.columns) {
         if (column.primary_key || column.unique) {
             const std::string index_name = column.primary_key
@@ -1026,7 +1187,6 @@ void apply_table_alter(Database& database, const std::string& old_name, const st
 
     database.tables.emplace(new_key, std::move(updated));
 
-    // Update foreign key references in all tables (including self-references).
     for (auto& [tbl_key, tbl] : database.tables) {
         (void)tbl_key;
         for (auto& col : tbl.columns) {
@@ -1064,8 +1224,14 @@ void observe_auto_inc(Table& current, const Column& col, const Value& value) {
 } // namespace
 
 struct Engine::Impl {
-    explicit Impl(std::filesystem::path root) : root(std::move(root)) {}
+    Impl(std::filesystem::path root, EncryptionConfig enc)
+        : root(std::move(root)), encryption(std::move(enc)) {}
+    ~Impl() {
+        if (!encryption.password.empty())
+            crypto::secure_zero(encryption.password.data(), encryption.password.size());
+    }
     std::filesystem::path root;
+    EncryptionConfig encryption;
     std::shared_ptr<void> directory_lock;
     mutable std::recursive_mutex mutex;
     std::map<std::string, std::uint64_t> revisions;
@@ -1074,13 +1240,58 @@ struct Engine::Impl {
     bool recovery_required{false};
 };
 
-Engine::Engine(std::filesystem::path data_root) : impl_(std::make_unique<Impl>(std::filesystem::absolute(data_root))) {
+Engine::Engine(std::filesystem::path data_root, EncryptionConfig encryption)
+    : impl_(std::make_unique<Impl>(std::filesystem::absolute(data_root), std::move(encryption))) {
+    if (impl_->encryption.mode == EncryptionMode::Password && impl_->encryption.password.empty())
+        throw DbError("Password encryption requires a non-empty password");
     std::filesystem::create_directories(impl_->root);
     impl_->root = std::filesystem::canonical(impl_->root);
     impl_->directory_lock = internal::lock_directory(impl_->root);
 }
 Engine::~Engine() = default;
 const std::filesystem::path& Engine::data_root() const { return impl_->root; }
+
+EncryptionConfig Engine::encryption() const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    return impl_->encryption;
+}
+
+void Engine::set_encryption(EncryptionConfig encryption) {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    if (encryption.mode == EncryptionMode::Password && encryption.password.empty())
+        throw DbError("Password encryption requires a non-empty password");
+    if (!impl_->encryption.password.empty())
+        crypto::secure_zero(impl_->encryption.password.data(), impl_->encryption.password.size());
+    impl_->encryption = std::move(encryption);
+}
+
+EncryptionMode Engine::database_encryption(const std::string& name) const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    internal::validate_identifier(name);
+    const auto directory = impl_->root / name;
+    DiskManager disk;
+    const auto primary = directory / "catalog.ydb";
+    const auto legacy = directory / "catalog.mdb";
+    if (std::filesystem::exists(primary)) return crypto::envelope_mode(disk.read_paged(primary));
+    if (std::filesystem::exists(legacy)) return crypto::envelope_mode(disk.read_paged(legacy));
+    const auto wal = directory / "wal.log";
+    if (std::filesystem::exists(wal)) {
+        std::ifstream in(wal, std::ios::binary);
+        if (in) {
+            char hdr[20];
+            if (in.read(hdr, 20)) {
+                std::uint64_t size = 0;
+                std::memcpy(&size, hdr + 8, 8);
+                if (size >= 60) {
+                    std::vector<std::uint8_t> head(60);
+                    if (in.read(reinterpret_cast<char*>(head.data()), 60))
+                        return crypto::envelope_mode(head);
+                }
+            }
+        }
+    }
+    return EncryptionMode::Plain;
+}
 
 std::vector<std::string> Engine::list_databases() const {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
@@ -1104,7 +1315,9 @@ void Engine::create_database(const std::string& name) {
     const auto directory = impl_->root / name;
     if (std::filesystem::exists(directory)) throw DbError("Database directory already exists: " + name);
     Database database; database.name = name; database.directory = directory;
-    DiskManager disk; disk.write_paged_atomic(directory / "catalog.ydb", internal::serialize_database(database));
+    DiskManager disk;
+    const auto payload = crypto::protect_payload(internal::serialize_database(database), impl_->encryption);
+    disk.write_paged_atomic(directory / "catalog.ydb", payload);
     std::ofstream(directory / "wal.log", std::ios::binary).close();
     internal::sync_file(directory / "wal.log");
 }
@@ -1145,7 +1358,7 @@ struct Session::Impl {
         internal::validate_identifier(name);
         const auto key = internal::lower(name);
         check_owner(key);
-        auto loaded = load_database(engine.data_root(), name);
+        auto loaded = load_database(engine.data_root(), name, engine.impl_->encryption);
         validate_constraints(loaded);
         if (has_database) --engine.impl_->users[internal::lower(database.name)];
         database = std::move(loaded); has_database = true;
@@ -1160,13 +1373,13 @@ struct Session::Impl {
         const auto key = internal::lower(database.name);
         check_owner(key);
         if (!transaction && revision != engine.impl_->revisions[key]) {
-            database = load_database(engine.data_root(), database.name);
+            database = load_database(engine.data_root(), database.name, engine.impl_->encryption);
             revision = engine.impl_->revisions[key];
         }
     }
     void committed() { revision = ++engine.impl_->revisions[internal::lower(database.name)]; }
     std::string commit() {
-        try { return commit_database(database, disk); }
+        try { return commit_database(database, disk, engine.impl_->encryption); }
         catch (const internal::RecoveryRequired&) { engine.impl_->recovery_required = true; throw; }
     }
     bool modifies(const Statement& stmt) const {
@@ -1326,48 +1539,21 @@ struct Session::Impl {
             throw DbError("Column does not exist: " + col_name);
         };
         switch (stmt.alter_action) {
-            case AlterAction::AddColumn:
-                specs.push_back({"", stmt.alter_column});
-                break;
+            case AlterAction::AddColumn: specs.push_back({"", stmt.alter_column}); break;
             case AlterAction::DropColumn: {
                 const auto idx = find_spec(stmt.name);
                 specs.erase(specs.begin() + static_cast<std::ptrdiff_t>(idx));
                 break;
             }
-            case AlterAction::RenameColumn: {
-                const auto idx = find_spec(stmt.name);
-                specs[idx].column.name = stmt.extra;
-                break;
-            }
-            case AlterAction::ModifyColumn: {
-                const auto idx = find_spec(stmt.alter_column.name);
-                specs[idx].column = stmt.alter_column;
-                break;
-            }
-            case AlterAction::ChangeColumn: {
-                const auto idx = find_spec(stmt.name);
-                specs[idx].column = stmt.alter_column;
-                break;
-            }
-            case AlterAction::AlterSetDefault: {
-                const auto idx = find_spec(stmt.name);
-                specs[idx].column.default_value = stmt.alter_column.default_value;
-                break;
-            }
-            case AlterAction::AlterDropDefault: {
-                const auto idx = find_spec(stmt.name);
-                specs[idx].column.default_value.reset();
-                break;
-            }
-            case AlterAction::AlterSetNotNull: {
-                const auto idx = find_spec(stmt.name);
-                specs[idx].column.not_null = true;
-                break;
-            }
+            case AlterAction::RenameColumn: specs[find_spec(stmt.name)].column.name = stmt.extra; break;
+            case AlterAction::ModifyColumn: specs[find_spec(stmt.alter_column.name)].column = stmt.alter_column; break;
+            case AlterAction::ChangeColumn: specs[find_spec(stmt.name)].column = stmt.alter_column; break;
+            case AlterAction::AlterSetDefault: specs[find_spec(stmt.name)].column.default_value = stmt.alter_column.default_value; break;
+            case AlterAction::AlterDropDefault: specs[find_spec(stmt.name)].column.default_value.reset(); break;
+            case AlterAction::AlterSetNotNull: specs[find_spec(stmt.name)].column.not_null = true; break;
             case AlterAction::AlterDropNotNull: {
                 const auto idx = find_spec(stmt.name);
-                if (specs[idx].column.primary_key)
-                    throw DbError("Cannot drop NOT NULL on a PRIMARY KEY column");
+                if (specs[idx].column.primary_key) throw DbError("Cannot drop NOT NULL on a PRIMARY KEY column");
                 specs[idx].column.not_null = false;
                 break;
             }
@@ -1375,30 +1561,26 @@ struct Session::Impl {
                 const auto idx = find_spec(stmt.name);
                 specs[idx].column.type = stmt.alter_column.type;
                 specs[idx].column.varchar_length = stmt.alter_column.varchar_length;
+                specs[idx].column.decimal_precision = stmt.alter_column.decimal_precision;
+                specs[idx].column.decimal_scale = stmt.alter_column.decimal_scale;
                 break;
             }
-            case AlterAction::RenameTable:
-                new_name = stmt.extra;
-                break;
+            case AlterAction::RenameTable: new_name = stmt.extra; break;
         }
         apply_table_alter(database, stmt.table, new_name, specs);
-        QueryResult result;
-        result.message = "Table altered";
-        return result;
+        QueryResult result; result.message = "Table altered"; return result;
     }
     QueryResult describe(const std::string& table_name) {
         require_database(); const auto& current = table(database, table_name); QueryResult result;
         result.columns = {"Field", "Type", "Null", "Key", "Default", "Extra", "References"};
         for (const auto& column : current.columns) {
-            const std::string type = internal::data_type_name(column.type) +
-                (column.type == DataType::VarChar ? "(" + std::to_string(column.varchar_length) + ")" : "");
             const std::string key = column.primary_key ? "PRI" : (column.unique ? "UNI" : "");
             const Value def_val = column.default_value ? Value::string_value(column.default_value->to_string()) : Value::null(DataType::VarChar);
             const std::string extra = column.auto_increment ? "AUTO_INCREMENT" : "";
             const std::string reference = column.references_table.empty() ? "" : column.references_table + "." + column.references_column;
             result.rows.push_back({
                 Value::string_value(column.name),
-                Value::string_value(type),
+                Value::string_value(internal::format_column_type(column)),
                 Value::string_value(column.not_null ? "NO" : "YES"),
                 Value::string_value(key),
                 def_val,
@@ -1605,6 +1787,30 @@ QueryResult Session::export_table(const std::string& name) {
     return result;
 }
 
+QueryResult Session::rekey(const EncryptionConfig& encryption) {
+    std::lock_guard<std::recursive_mutex> lock(impl_->engine.impl_->mutex);
+    if (impl_->engine.impl_->recovery_required) throw DbError("Engine requires recovery; close and reopen Yabhu");
+    if (impl_->transaction) throw DbError("Commit or rollback the transaction before changing encryption");
+    if (encryption.mode == EncryptionMode::Password && encryption.password.empty())
+        throw DbError("Password encryption requires a non-empty password");
+    impl_->refresh();
+    impl_->require_database();
+    const auto start = std::chrono::steady_clock::now();
+    const auto previous = impl_->engine.impl_->encryption;
+    try {
+        impl_->engine.set_encryption(encryption);
+        const auto warning = impl_->commit();
+        impl_->committed();
+        QueryResult result;
+        result.message = "Encryption updated" + warning;
+        result.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        return result;
+    } catch (...) {
+        impl_->engine.set_encryption(previous);
+        throw;
+    }
+}
+
 TablePage Session::browse_table(const std::string& name, const TableQuery& query) {
     std::lock_guard<std::recursive_mutex> lock(impl_->engine.impl_->mutex);
     impl_->refresh(); impl_->require_database();
@@ -1615,15 +1821,23 @@ TablePage Session::browse_table(const std::string& name, const TableQuery& query
         if (c < 0) throw DbError("Unknown column: " + field);
         return static_cast<std::size_t>(c);
     };
+    auto filter_compatible = [](DataType col, DataType val) {
+        if (col == val) return true;
+        if (internal::is_numeric_type(col) && internal::is_numeric_type(val)) return true;
+        auto str = [](DataType t) { return t == DataType::VarChar || t == DataType::Text || t == DataType::Json; };
+        if (str(col) && str(val)) return true;
+        if ((col == DataType::Date || col == DataType::DateTime) &&
+            (val == DataType::Date || val == DataType::DateTime || val == DataType::VarChar || val == DataType::Text))
+            return true;
+        return false;
+    };
     std::vector<std::size_t> filter_columns;
     for (const auto& filter : query.filters) {
         const auto c = column(filter.column); filter_columns.push_back(c);
         if (filter.op < FilterOp::Equal || filter.op > FilterOp::NotContains) throw DbError("Unknown filter operation");
         if (filter.op != FilterOp::IsNull && filter.op != FilterOp::IsNotNull &&
             filter.op != FilterOp::Contains && filter.op != FilterOp::NotContains && !filter.value.is_null) {
-            const auto type = current.columns[c].type;
-            if (type != filter.value.type && !((type == DataType::Int || type == DataType::Double) &&
-                (filter.value.type == DataType::Int || filter.value.type == DataType::Double)))
+            if (!filter_compatible(current.columns[c].type, filter.value.type))
                 throw DbError("Filter type mismatch");
         }
     }
@@ -1640,8 +1854,10 @@ TablePage Session::browse_table(const std::string& name, const TableQuery& query
             else if (filter.op == FilterOp::Contains || filter.op == FilterOp::NotContains) {
                 if (value.is_null || filter.value.is_null) ok = false;
                 else {
-                    const std::string needle = filter.value.type == DataType::VarChar ? filter.value.text : filter.value.to_string();
-                    const std::string hay = value.type == DataType::VarChar ? value.text : value.to_string();
+                    const std::string needle = (filter.value.type == DataType::VarChar || filter.value.type == DataType::Text)
+                                                   ? filter.value.text : filter.value.to_string();
+                    const std::string hay = (value.type == DataType::VarChar || value.type == DataType::Text)
+                                                ? value.text : value.to_string();
                     const bool found = internal::contains_icase(hay, needle);
                     ok = filter.op == FilterOp::Contains ? found : !found;
                 }

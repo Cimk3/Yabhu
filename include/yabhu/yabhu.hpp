@@ -23,21 +23,59 @@ private:
     std::size_t position_;
 };
 
-enum class DataType : std::uint8_t { Int = 1, Double = 2, VarChar = 3, Boolean = 4 };
+enum class EncryptionMode : std::uint8_t {
+    Plain = 0,
+    Hardcoded = 1,
+    Password = 2
+};
+
+struct EncryptionConfig {
+    EncryptionMode mode{EncryptionMode::Plain};
+    std::string password;
+
+    static EncryptionConfig plain();
+    static EncryptionConfig hardcoded();
+    static EncryptionConfig with_password(std::string password);
+};
+
+enum class DataType : std::uint8_t {
+    Int = 1,
+    Double = 2,
+    VarChar = 3,
+    Boolean = 4,
+    Text = 5,
+    Decimal = 6,
+    Date = 7,
+    DateTime = 8,
+    Blob = 9,
+    Json = 10
+};
 
 struct Value {
     DataType type{DataType::Int};
     bool is_null{true};
-    std::int64_t integer{0};
+    std::int64_t integer{0}; // Int, Decimal (scaled), Date (epoch days), DateTime (epoch seconds)
+    std::uint8_t scale{0};   // Decimal scale (0..18)
     double floating{0.0};
-    std::string text;
+    std::string text;        // VarChar, Text, Blob (raw bytes), Json
     bool boolean{false};
 
     static Value null(DataType type = DataType::Int);
     static Value integer_value(std::int64_t value);
     static Value double_value(double value);
     static Value string_value(std::string value);
+    static Value text_value(std::string value);
     static Value boolean_value(bool value);
+    static Value decimal_value(std::int64_t scaled, std::uint8_t scale);
+    static Value parse_decimal(const std::string& text, std::uint8_t precision = 18, std::uint8_t scale = 2);
+    static Value date_value(std::int64_t days_since_epoch);
+    static Value parse_date(const std::string& text);
+    static Value datetime_value(std::int64_t seconds_since_epoch);
+    static Value parse_datetime(const std::string& text);
+    static Value blob_value(std::string raw_bytes);
+    static Value parse_blob_hex(const std::string& hex);
+    static Value json_value(std::string json_text);
+
     std::string to_string() const;
     std::string key() const;
 };
@@ -48,6 +86,8 @@ struct Column {
     std::string name;
     DataType type{DataType::Int};
     std::size_t varchar_length{255};
+    std::uint8_t decimal_precision{18};
+    std::uint8_t decimal_scale{2};
     bool not_null{false};
     bool primary_key{false};
     bool unique{false};
@@ -202,7 +242,7 @@ struct IndexInfo {
 
 class Engine {
 public:
-    explicit Engine(std::filesystem::path data_root);
+    explicit Engine(std::filesystem::path data_root, EncryptionConfig encryption = {});
     ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
@@ -210,6 +250,9 @@ public:
     void create_database(const std::string& name);
     void drop_database(const std::string& name);
     const std::filesystem::path& data_root() const;
+    EncryptionConfig encryption() const;
+    void set_encryption(EncryptionConfig encryption);
+    EncryptionMode database_encryption(const std::string& name) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -237,6 +280,7 @@ public:
     QueryResult alter_table(const std::string& name, const std::string& new_name, const std::vector<ColumnSpec>& specs);
     QueryResult rename_table(const std::string& old_name, const std::string& new_name);
     QueryResult truncate_table(const std::string& name);
+    QueryResult rekey(const EncryptionConfig& encryption);
     QueryResult insert_row(const std::string& table, const std::vector<Value>& values);
     QueryResult insert_rows(const std::string& table, const std::vector<std::vector<Value>>& rows);
     QueryResult update_row(const std::string& table, const Row& expected, const std::vector<Value>& values);

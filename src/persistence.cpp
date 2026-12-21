@@ -18,8 +18,13 @@ public:
         bytes.insert(bytes.end(), value.begin(), value.end());
     }
     void value(const Value& value) {
-        pod(value.type); pod(static_cast<std::uint8_t>(value.is_null));
-        pod(value.integer); pod(value.floating); string(value.text); pod(static_cast<std::uint8_t>(value.boolean));
+        pod(value.type);
+        pod(static_cast<std::uint8_t>(value.is_null));
+        pod(value.integer);
+        pod(value.scale);
+        pod(value.floating);
+        string(value.text);
+        pod(static_cast<std::uint8_t>(value.boolean));
     }
 };
 
@@ -35,11 +40,19 @@ public:
         if (pos_ + size > bytes_.size()) throw DbError("Corrupt database string");
         std::string value(reinterpret_cast<const char*>(bytes_.data() + pos_), size); pos_ += size; return value;
     }
-    Value value() {
-        Value value; value.type = pod<DataType>(); value.is_null = pod<std::uint8_t>() != 0;
-        value.integer = pod<std::int64_t>(); value.floating = pod<double>(); value.text = string(); value.boolean = pod<std::uint8_t>() != 0;
-        if (value.type != DataType::Int && value.type != DataType::Double && value.type != DataType::VarChar && value.type != DataType::Boolean)
+    Value value(bool has_v4_scale) {
+        Value value;
+        value.type = pod<DataType>();
+        value.is_null = pod<std::uint8_t>() != 0;
+        value.integer = pod<std::int64_t>();
+        if (has_v4_scale) value.scale = pod<std::uint8_t>();
+        value.floating = pod<double>();
+        value.text = string();
+        value.boolean = pod<std::uint8_t>() != 0;
+        if (value.type < DataType::Int || value.type > DataType::Json)
             throw DbError("Unknown value type in database snapshot");
+        if (value.type == DataType::Decimal && value.scale > 18)
+            throw DbError("Invalid DECIMAL scale in database snapshot");
         if (!value.is_null && value.type == DataType::Double && !std::isfinite(value.floating))
             throw DbError("Non-finite value in database snapshot");
         if (value.type == DataType::Double && value.floating == 0) value.floating = 0;
@@ -55,7 +68,7 @@ private:
 
 std::vector<std::uint8_t> serialize_database(const Database& database) {
     Writer writer;
-    const char magic[8] = {'Y','A','B','H','U','0','0','1'};
+    const char magic[8] = {'Y','A','B','H','U','0','0','2'};
     writer.bytes.insert(writer.bytes.end(), magic, magic + 8);
     writer.string(database.name);
     writer.pod(static_cast<std::uint32_t>(database.tables.size()));
@@ -69,6 +82,8 @@ std::vector<std::uint8_t> serialize_database(const Database& database) {
             writer.string(column.name);
             writer.pod(column.type);
             writer.pod(static_cast<std::uint32_t>(column.varchar_length));
+            writer.pod(column.decimal_precision);
+            writer.pod(column.decimal_scale);
             writer.pod(static_cast<std::uint8_t>(column.not_null));
             writer.pod(static_cast<std::uint8_t>(column.primary_key));
             writer.pod(static_cast<std::uint8_t>(column.unique));
@@ -105,10 +120,12 @@ Database deserialize_database(const std::vector<std::uint8_t>& data, const std::
     const auto m_v1 = pack_magic("MINIDB01");
     const auto m_v2 = pack_magic("MINIDB02");
     const auto m_v3 = pack_magic("YABHU001");
-    if (magic != m_v1 && magic != m_v2 && magic != m_v3)
+    const auto m_v4 = pack_magic("YABHU002");
+    if (magic != m_v1 && magic != m_v2 && magic != m_v3 && magic != m_v4)
         throw DbError("Invalid or unsupported database snapshot");
-    const bool has_index_owner = (magic == m_v2 || magic == m_v3);
-    const bool has_yabhu_meta = (magic == m_v3);
+    const bool has_index_owner = (magic == m_v2 || magic == m_v3 || magic == m_v4);
+    const bool has_yabhu_meta = (magic == m_v3 || magic == m_v4);
+    const bool has_v4_types = (magic == m_v4);
 
     Database database;
     database.directory = directory;
@@ -127,15 +144,22 @@ Database deserialize_database(const std::vector<std::uint8_t>& data, const std::
             column.name = reader.string();
             column.type = reader.pod<DataType>();
             validate_identifier(column.name);
-            if (column.type < DataType::Int || column.type > DataType::Boolean)
+            if (column.type < DataType::Int || column.type > DataType::Json)
                 throw DbError("Invalid column type in snapshot");
             column.varchar_length = reader.pod<std::uint32_t>();
+            if (has_v4_types) {
+                column.decimal_precision = reader.pod<std::uint8_t>();
+                column.decimal_scale = reader.pod<std::uint8_t>();
+                if (column.decimal_precision == 0 || column.decimal_precision > 18 ||
+                    column.decimal_scale > column.decimal_precision)
+                    throw DbError("Invalid DECIMAL metadata in snapshot");
+            }
             column.not_null = reader.pod<std::uint8_t>() != 0;
             column.primary_key = reader.pod<std::uint8_t>() != 0;
             column.unique = reader.pod<std::uint8_t>() != 0;
             if (has_yabhu_meta) {
                 column.auto_increment = reader.pod<std::uint8_t>() != 0;
-                if (reader.pod<std::uint8_t>() != 0) column.default_value = reader.value();
+                if (reader.pod<std::uint8_t>() != 0) column.default_value = reader.value(has_v4_types);
             }
             column.references_table = reader.string();
             column.references_column = reader.string();
@@ -148,7 +172,7 @@ Database deserialize_database(const std::vector<std::uint8_t>& data, const std::
             row.rid = reader.pod<std::int64_t>();
             const auto value_count = reader.pod<std::uint32_t>();
             if (value_count != table.columns.size()) throw DbError("Row width mismatch in database snapshot");
-            for (std::uint32_t c = 0; c < value_count; ++c) row.values.push_back(reader.value());
+            for (std::uint32_t c = 0; c < value_count; ++c) row.values.push_back(reader.value(has_v4_types));
             table.rows.push_back(std::move(row));
         }
         const auto index_count = reader.pod<std::uint32_t>();

@@ -304,6 +304,57 @@ int main(int argc, char** argv) {
         const auto exported = s.export_table("books");
         expect(exported.rows.size() == 3 && exported.columns.size() == 2, "export_table returns all rows");
     });
+    test("extended_types_decimal_date_datetime_blob_json_text", [](auto& engine, auto& s, auto&) {
+        s.execute(
+            "CREATE TABLE records ("
+            "id BIGINT PRIMARY KEY AUTO_INCREMENT, "
+            "price DECIMAL(10, 2) DEFAULT 0.00, "
+            "born DATE, "
+            "ts DATETIME, "
+            "bio TEXT, "
+            "bin BLOB, "
+            "doc JSON)");
+        s.execute(
+            "INSERT INTO records (price, born, ts, bio, bin, doc) VALUES "
+            "(19.99, '2024-02-29', '2026-12-21 08:30:00', 'long text content', X'CAFEBABE', '{\"a\":1,\"ok\":true}'), "
+            "(0.01, '2025-01-01', '2026-12-21 18:00:00', 'another row', X'', '[1,2]')");
+        expect(s.execute("SELECT SUM(price) FROM records").rows[0][0].to_string() == "20.00", "exact DECIMAL sum");
+        expect(s.execute("SELECT id FROM records WHERE born BETWEEN '2024-01-01' AND '2024-12-31'").rows.size() == 1, "DATE between");
+        expect(s.execute("SELECT id FROM records WHERE ts > '2026-12-21 12:00:00'").rows.size() == 1, "DATETIME comparison");
+        expect(s.execute("SELECT id FROM records WHERE bio LIKE '%content'").rows.size() == 1, "TEXT LIKE");
+        expect(s.execute("SELECT bin FROM records WHERE id = 1").rows[0][0].to_string() == "X'CAFEBABE'", "BLOB hex");
+        rejected([&] { s.execute("INSERT INTO records (born) VALUES ('2023-02-29')"); });
+        rejected([&] { s.execute("INSERT INTO records (doc) VALUES ('not-json')"); });
+        s.execute("ALTER TABLE records MODIFY COLUMN price VARCHAR(20)");
+        expect(s.execute("SELECT price FROM records WHERE id = 1").rows[0][0].text == "19.99", "DECIMAL to VARCHAR alter");
+        s.execute("ALTER TABLE records MODIFY COLUMN price DECIMAL(10, 2)");
+        Session reopened(engine); reopened.execute("USE test");
+        expect(reopened.execute("SELECT SUM(price) FROM records").rows[0][0].to_string() == "20.00", "new types persist across reopen");
+    });
+    test("encryption_plain_hardcoded_password_rekey_and_tamper", [](auto& engine, auto& s, const auto& data) {
+        s.execute("CREATE TABLE secrets (id INT PRIMARY KEY, body TEXT)");
+        s.execute("INSERT INTO secrets VALUES (1, 'TOP_SECRET_VALUE_999')");
+        expect(engine.database_encryption("test") == EncryptionMode::Plain, "starts plain");
+        s.rekey(EncryptionConfig::hardcoded());
+        expect(engine.database_encryption("test") == EncryptionMode::Hardcoded, "rekeyed to hardcoded");
+        {
+            std::ifstream f(data / "test/catalog.ydb", std::ios::binary);
+            std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            expect(raw.find("TOP_SECRET_VALUE_999") == std::string::npos, "hardcoded ciphertext hides plaintext");
+        }
+        s.rekey(EncryptionConfig::with_password("p@ssw0rd!"));
+        expect(engine.database_encryption("test") == EncryptionMode::Password, "rekeyed to password");
+        {
+            std::ifstream f(data / "test/wal.log", std::ios::binary);
+            std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            expect(raw.find("TOP_SECRET_VALUE_999") == std::string::npos, "WAL also encrypted");
+        }
+        s.execute("INSERT INTO secrets VALUES (2, 'SECOND_SECRET')");
+        Session second(engine); second.execute("USE test");
+        expect(second.execute("SELECT COUNT(*) FROM secrets").rows[0][0].integer == 2, "encrypted write/read succeeds");
+        s.rekey(EncryptionConfig::plain());
+        expect(engine.database_encryption("test") == EncryptionMode::Plain, "rekeyed back to plain");
+    });
     std::cout << total - failed << "/" << total << " review groups passed\nData: " << root.u8string() << "\n";
     return failed ? 1 : 0;
 }

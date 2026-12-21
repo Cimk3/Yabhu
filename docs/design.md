@@ -16,23 +16,24 @@ Relation operators: scan, join (INNER/LEFT/RIGHT/CROSS), filter, project, aggreg
     ▼
 TableHeap + B+Tree indexes
     ▼
-Paged snapshot file (catalog.ydb) + WAL (wal.log) + DiskManager
+YABHU002 Snapshot → Optional YENC0001 (AES-256-GCM) → Paged catalog.ydb + wal.log
 ```
 
-## 2. 数据格式与兼容
+## 2. 字段类型
+
+支持 10 种类型：`BIGINT`、`DOUBLE`、`DECIMAL(p, s)`（1..18 位定点数，64 位整数缩放存储）、`VARCHAR(n)`、`TEXT`、`BOOLEAN`、`DATE`（自 1970-01-01 起的天数）、`DATETIME`（自 1970-01-01 00:00:00 起的秒数）、`BLOB`、`JSON`（写入时执行 RFC 8259 语法校验）。
+
+## 3. 存储格式与加密
 
 - **页式快照**：8 KiB 页（64 字节页头 + 8128 字节负载 + FNV-1a 校验），写入魔数 `YDBP`，读取兼容 `YDBP` 与历史 `MDBP`。
-- **快照内容**：写入魔数 `YABHU001`，保存数据库名、表、`next_rid`、`next_auto_inc`、列定义（含 `auto_increment` 与 `default_value`）、行数据与索引（含 `constraint_owned`）。读取兼容 `MINIDB01` 与 `MINIDB02`。
-- **WAL**：写入魔数 `YWAL0001`，读取兼容 `YWAL0001` 与 `MWAL0001`。提交先落盘 WAL，再原子写入 `catalog.ydb` 并压缩 WAL，随后清理旧 `catalog.mdb`。
+- **快照内容**：写入魔数 `YABHU002`，兼容读取 `YABHU001`、`MINIDB02` 与 `MINIDB01`。
+- **加密信封（`YENC0001`）**：
+  - `Plain`：不封装，直接明文存储。
+  - `Hardcoded`：使用内置密钥（默认常量或编译宏 `YABHU_HARDCODED_KEY`）+ 每写随机 16 字节 Salt 派生 256 位密钥，AES-256-GCM 加密。
+  - `Password`：用户口令 + 随机 16 字节 Salt 经 PBKDF2-HMAC-SHA256（100,000 次迭代）派生 256 位密钥，随机 12 字节 Nonce，AES-256-GCM 加密，44 字节信封头作为 AAD 参与认证。
+  - 加密同时作用于 `catalog.ydb` 和 `wal.log` 负载；口令错误或篡改任意字节均会触发 GCM 认证失败。
 - **目录锁**：跨进程系统文件锁 `.yabhu.lock`。
-
-## 3. 表结构修改（ALTER TABLE）与约束
-
-SQL `ALTER TABLE` 与 GUI `Session::alter_table` 共用 `apply_table_alter` 原子路径：
-1. 变更前序列化全库 before-image；
-2. 校验表名/列名合法性、转换已有行数据、填充新增列的默认值或自增序列、保留有效用户索引并重建主键/唯一约束索引、同步更新所有表的外键引用目标；
-3. 执行全库约束校验与索引重建，任一步骤失败均完整回滚。
 
 ## 4. 明确边界
 
-Yabhu 定位为轻量单机关系型 DBMS，表和索引主要驻留内存，持久化采用全库快照 + after-image WAL（快照上限 1 GiB）。暂未实现多用户网络协议、MVCC、子查询、视图、触发器、存储过程与复合主键/索引。
+表和索引主要驻留内存，持久化采用全库快照 + after-image WAL（快照上限 1 GiB）。暂未实现多用户网络协议、MVCC、子查询、视图、触发器、存储过程与复合主键/索引。

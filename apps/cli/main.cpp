@@ -1,6 +1,7 @@
 #include "yabhu/yabhu.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -78,6 +79,7 @@ std::string csv_cell(const std::string& value) {
     for (char c : value) { if (c == '\"') escaped += "\"\""; else escaped += c; }
     return escaped + "\"";
 }
+
 std::string json_string(const std::string& value) {
     std::ostringstream out; out << '"';
     for (unsigned char c : value) {
@@ -100,10 +102,12 @@ void print_result(const yabhu::QueryResult& result, const std::string& format, b
                 const auto& value = result.rows[r][c];
                 std::cout << json_string(result.columns[c]) << ":";
                 if (value.is_null) std::cout << "null";
-                else if (value.type == yabhu::DataType::VarChar) std::cout << json_string(value.text);
+                else if (value.type == yabhu::DataType::Json) std::cout << value.text;
                 else if (value.type == yabhu::DataType::Boolean) std::cout << (value.boolean ? "true" : "false");
                 else if (value.type == yabhu::DataType::Double) std::cout << std::setprecision(std::numeric_limits<double>::max_digits10) << value.floating;
-                else std::cout << value.integer;
+                else if (value.type == yabhu::DataType::Int) std::cout << value.integer;
+                else if (value.type == yabhu::DataType::Decimal) std::cout << value.to_string();
+                else std::cout << json_string(value.to_string());
             }
             std::cout << "}";
         }
@@ -139,10 +143,29 @@ void print_result(const yabhu::QueryResult& result, const std::string& format, b
     if (timer) std::cout << "Time: " << std::fixed << std::setprecision(3) << result.elapsed_ms << " ms\n";
 }
 
+yabhu::EncryptionConfig build_encryption(const std::string& mode, const std::string& key, const std::string& key_env) {
+    std::string secret = key;
+    if (!key_env.empty()) {
+        const char* val = std::getenv(key_env.c_str());
+        if (!val || !*val) throw yabhu::DbError("Environment variable is not set or empty: " + key_env);
+        secret = val;
+    }
+    if (mode == "plain") return yabhu::EncryptionConfig::plain();
+    if (mode == "hardcoded") return yabhu::EncryptionConfig::hardcoded();
+    if (mode == "password") {
+        if (secret.empty()) throw yabhu::DbError("Mode 'password' requires --key or --key-env");
+        return yabhu::EncryptionConfig::with_password(secret);
+    }
+    throw yabhu::DbError("Invalid encryption mode (expected plain, hardcoded, or password): " + mode);
+}
+
 void help() {
-    std::cout << "Yabhu CLI\n"
+    std::cout << "Yabhu CLI 1.1.0\n"
               << "  yabhu_cli --data DIR [--database DB] [--execute SQL | --file FILE] [--format table|csv|json]\n"
-              << "Meta commands: .help .databases .use DB .tables .schema TABLE .ddl TABLE .indexes TABLE .timer on|off .exit\n";
+              << "            [--encrypt plain|hardcoded|password] [--key SECRET | --key-env VAR]\n"
+              << "            [--rekey plain|hardcoded|password] [--new-key SECRET]\n"
+              << "Meta commands: .help .databases .use DB .tables .schema TABLE .ddl TABLE .indexes TABLE\n"
+              << "               .rekey plain|hardcoded|password [KEY] .timer on|off .exit\n";
 }
 } // namespace
 
@@ -166,6 +189,7 @@ int main(int argc, char** argv) {
         SetConsoleCP(CP_UTF8); SetConsoleOutputCP(CP_UTF8);
 #endif
         std::string data = "./data", database, execute, file, format = "table";
+        std::string encrypt_mode = "plain", key, key_env, rekey_mode, new_key;
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
             auto value = [&](const std::string& name) -> std::string {
@@ -176,14 +200,25 @@ int main(int argc, char** argv) {
             else if (arg == "--execute" || arg == "-e") execute = value(arg);
             else if (arg == "--file" || arg == "-f") file = value(arg);
             else if (arg == "--format") format = value(arg);
+            else if (arg == "--encrypt") encrypt_mode = value(arg);
+            else if (arg == "--key") key = value(arg);
+            else if (arg == "--key-env") key_env = value(arg);
+            else if (arg == "--rekey") rekey_mode = value(arg);
+            else if (arg == "--new-key") new_key = value(arg);
             else if (arg == "--help" || arg == "-h") { help(); return 0; }
             else throw yabhu::DbError("Unknown option: " + arg);
         }
         if (format != "table" && format != "csv" && format != "json") throw yabhu::DbError("Invalid output format");
         if (!execute.empty() && !file.empty()) throw yabhu::DbError("Use either --execute or --file, not both");
-        yabhu::Engine engine(std::filesystem::u8path(data));
+        const auto enc_cfg = build_encryption(encrypt_mode, key, key_env);
+        yabhu::Engine engine(std::filesystem::u8path(data), enc_cfg);
         yabhu::Session session(engine);
         if (!database.empty()) session.execute("USE " + database);
+        if (!rekey_mode.empty()) {
+            const auto next_cfg = build_encryption(rekey_mode, new_key, "");
+            print_result(session.rekey(next_cfg), format, false);
+            if (execute.empty() && file.empty()) return 0;
+        }
         if (!file.empty()) {
             std::ifstream input(std::filesystem::u8path(file));
             if (!input) throw yabhu::DbError("Cannot open SQL file: " + file);
@@ -193,7 +228,7 @@ int main(int argc, char** argv) {
             for (const auto& statement : yabhu::split_sql_statements(execute)) print_result(session.execute(statement), format, false);
             return 0;
         }
-        std::cout << "Yabhu 1.0.0 — type .help for help\n";
+        std::cout << "Yabhu 1.1.0 — type .help for help\n";
         bool timer = false;
         std::string line, sql;
         while (std::cout << (sql.empty() ? "yabhu> " : "    -> ") && std::getline(std::cin, line)) {
@@ -205,6 +240,12 @@ int main(int argc, char** argv) {
                 if (name == ".timer") { std::string mode; command >> mode; timer = mode == "on"; std::cout << "Timer " << (timer ? "on" : "off") << "\n"; continue; }
                 if (name == ".databases") { print_result(session.execute("SHOW DATABASES"), format, timer); continue; }
                 if (name == ".tables") { print_result(session.execute("SHOW TABLES"), format, timer); continue; }
+                if (name == ".rekey") {
+                    std::string mode, pw; command >> mode;
+                    std::getline(command >> std::ws, pw);
+                    print_result(session.rekey(build_encryption(mode, pw, "")), format, timer);
+                    continue;
+                }
                 std::string object; command >> object;
                 if (name == ".use" && !object.empty()) { print_result(session.execute("USE " + object), format, timer); continue; }
                 if (name == ".schema" && !object.empty()) { print_result(session.execute("DESCRIBE " + object), format, timer); continue; }

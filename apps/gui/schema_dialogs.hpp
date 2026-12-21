@@ -54,24 +54,113 @@ private:
     QString confirmation_;
 };
 
+class EncryptionDialog final : public FormDialog {
+public:
+    EncryptionDialog(yabhu::EncryptionMode current_mode, bool has_selected_db, QWidget* parent)
+        : FormDialog(parent), has_db_(has_selected_db) {
+        setObjectName("encryptionDialog");
+        setWindowTitle(QStringLiteral("存储加密设置"));
+        set_header(QStringLiteral("存储加密设置"),
+                   QStringLiteral("选择数据存储方式：明文、硬编码内置密钥（AES-256-GCM）或口令加密（PBKDF2-HMAC-SHA256 + AES-256-GCM）。"));
+        resize(560, 380);
+
+        auto* layout = new QVBoxLayout(body_);
+        layout->setContentsMargins(0, 4, 0, 0);
+        layout->setSpacing(12);
+
+        auto* form = new QFormLayout;
+        form->setSpacing(10);
+
+        mode_ = new QComboBox(body_);
+        mode_->setObjectName("encryptionMode");
+        mode_->addItem(QStringLiteral("明文（不加密，兼容历史数据）"), static_cast<int>(yabhu::EncryptionMode::Plain));
+        mode_->addItem(QStringLiteral("硬编码内置密钥（AES-256-GCM）"), static_cast<int>(yabhu::EncryptionMode::Hardcoded));
+        mode_->addItem(QStringLiteral("自定义口令（PBKDF2-SHA256 + AES-256-GCM）"), static_cast<int>(yabhu::EncryptionMode::Password));
+        mode_->setCurrentIndex(static_cast<int>(current_mode));
+        form->addRow(QStringLiteral("加密模式"), mode_);
+
+        auto* pw_row = new QHBoxLayout;
+        password_ = new QLineEdit(body_);
+        password_->setObjectName("encryptionPassword");
+        password_->setEchoMode(QLineEdit::Password);
+        password_->setPlaceholderText(QStringLiteral("输入加密/解锁口令"));
+        show_pw_ = new QCheckBox(QStringLiteral("显示"), body_);
+        connect(show_pw_, &QCheckBox::toggled, this, [this](bool checked) {
+            password_->setEchoMode(checked ? QLineEdit::Normal : QLineEdit::Password);
+        });
+        pw_row->addWidget(password_, 1);
+        pw_row->addWidget(show_pw_);
+        form->addRow(QStringLiteral("口令"), pw_row);
+
+        rekey_ = new QCheckBox(QStringLiteral("立即按新方式重写当前数据库（明文 ↔ 加密转换或修改口令）"), body_);
+        rekey_->setObjectName("rekeyCurrentDb");
+        rekey_->setEnabled(has_db_);
+        rekey_->setChecked(has_db_);
+        form->addRow(QStringLiteral("转换数据"), rekey_);
+
+        layout->addLayout(form);
+
+        auto* tip = new QLabel(
+            QStringLiteral("说明：\n"
+                           "• 若仅需解锁已有加密目录，请取消勾选「转换数据」，选好模式/口令后保存即可解锁。\n"
+                           "• 若勾选「转换数据」，当前选中数据库的 catalog.ydb 与 wal.log 会立即以新模式重写。"), body_);
+        tip->setProperty("muted", true);
+        tip->setWordWrap(true);
+        layout->addWidget(tip);
+        layout->addStretch();
+
+        auto update_pw = [this] {
+            const bool need_pw = mode_->currentData().toInt() == static_cast<int>(yabhu::EncryptionMode::Password);
+            password_->setEnabled(need_pw);
+            show_pw_->setEnabled(need_pw);
+            if (!need_pw) password_->clear();
+        };
+        connect(mode_, &QComboBox::currentIndexChanged, this, update_pw);
+        update_pw();
+
+        buttons_->button(QDialogButtonBox::Save)->setText(QStringLiteral("应用设置"));
+        connect(buttons_, &QDialogButtonBox::accepted, this, [this] {
+            const auto selected = static_cast<yabhu::EncryptionMode>(mode_->currentData().toInt());
+            yabhu::EncryptionConfig cfg;
+            cfg.mode = selected;
+            if (selected == yabhu::EncryptionMode::Password) {
+                if (password_->text().isEmpty()) {
+                    show_error(QStringLiteral("口令加密模式必须输入非空口令。"));
+                    return;
+                }
+                cfg.password = utf8(password_->text());
+            }
+            show_error({});
+            if (on_apply) on_apply(cfg, has_db_ && rekey_->isChecked());
+        });
+    }
+
+    std::function<void(yabhu::EncryptionConfig, bool)> on_apply;
+
+private:
+    bool has_db_{false};
+    QComboBox* mode_;
+    QLineEdit* password_;
+    QCheckBox* show_pw_;
+    QCheckBox* rekey_;
+};
+
 class TableSchemaDialog final : public FormDialog {
 public:
-    // If existing is std::nullopt -> Create Table mode; otherwise -> Alter Table mode.
     TableSchemaDialog(std::vector<TableMeta> tables, std::optional<TableMeta> existing, QWidget* parent)
         : FormDialog(parent), tables_(std::move(tables)), edit_mode_(existing.has_value()) {
         setObjectName(edit_mode_ ? "alterTableDialog" : "createTableDialog");
         setWindowTitle(edit_mode_ ? QStringLiteral("设计表（修改结构） · ") + q(existing->name) : QStringLiteral("新建数据表"));
         set_header(
             edit_mode_ ? QStringLiteral("设计表 · ") + q(existing->name) : QStringLiteral("新建数据表"),
-            edit_mode_ ? QStringLiteral("可视化修改表名，新增、删除、重命名或调整字段类型、长度、默认值、自增与约束；保存时原子校验并提交。")
-                       : QStringLiteral("定义表名称、字段类型、默认值、自增及主键、非空、唯一与外键约束。"));
-        resize(1220, 620);
+            edit_mode_ ? QStringLiteral("可视化修改表名，新增、删除、重命名或调整字段类型、长度/精度、默认值、自增与约束；保存时原子校验并提交。")
+                       : QStringLiteral("定义表名称、字段类型（支持 10 种类型）、默认值、自增及主键、非空、唯一与外键约束。"));
+        resize(1280, 620);
 
         auto* layout = new QVBoxLayout(body_);
         layout->setContentsMargins(0, 0, 0, 0);
         layout->setSpacing(12);
 
-        // Table name card
         auto* name_card = new QFrame(body_);
         name_card->setProperty("subtleCard", true);
         auto* name_row = new QHBoxLayout(name_card);
@@ -81,13 +170,12 @@ public:
         name_lbl->setProperty("sectionTitle", true);
         name_ = new QLineEdit(edit_mode_ ? q(existing->name) : QString(), name_card);
         name_->setObjectName("tableName");
-        name_->setPlaceholderText(QStringLiteral("例如：students、departments"));
+        name_->setPlaceholderText(QStringLiteral("例如：students、orders"));
         name_->setMinimumHeight(32);
         name_row->addWidget(name_lbl);
         name_row->addWidget(name_, 1);
         layout->addWidget(name_card);
 
-        // Action bar above grid
         auto* bar = new QHBoxLayout;
         bar->setSpacing(8);
         auto* fields_lbl = new QLabel(QStringLiteral("字段定义"), body_);
@@ -126,16 +214,16 @@ public:
             down_btn->setIcon(ThemeManager::instance().icon(IconKind::ArrowDown, 15));
         });
 
-        grid_ = new QTableWidget(0, 10, body_);
+        grid_ = new QTableWidget(0, 11, body_);
         grid_->setObjectName("fieldGrid");
         grid_->setHorizontalHeaderLabels({
-            QStringLiteral("字段名"), QStringLiteral("类型"), QStringLiteral("长度"),
+            QStringLiteral("字段名"), QStringLiteral("类型"), QStringLiteral("长度/精度"), QStringLiteral("小数位"),
             QStringLiteral("默认值"), QStringLiteral("自增"),
             QStringLiteral("主键"), QStringLiteral("非空"), QStringLiteral("唯一"),
             QStringLiteral("引用表"), QStringLiteral("引用字段")
         });
         grid_->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
-        grid_->horizontalHeader()->setMinimumSectionSize(48);
+        grid_->horizontalHeader()->setMinimumSectionSize(46);
         grid_->horizontalHeader()->setStretchLastSection(true);
         grid_->horizontalHeader()->setMinimumHeight(36);
         grid_->horizontalHeader()->setHighlightSections(false);
@@ -143,11 +231,11 @@ public:
         grid_->setAlternatingRowColors(true);
         grid_->setSelectionBehavior(QAbstractItemView::SelectRows);
 
-        const int widths[] = {138, 118, 92, 128, 52, 52, 52, 52, 136, 145};
-        for (int c = 0; c < 10; ++c) grid_->setColumnWidth(c, widths[c]);
+        const int widths[] = {132, 114, 92, 66, 122, 48, 48, 48, 48, 128, 136};
+        for (int c = 0; c < 11; ++c) grid_->setColumnWidth(c, widths[c]);
         layout->addWidget(grid_, 1);
 
-        auto* tip = new QLabel(QStringLiteral("提示：VARCHAR 按 UTF-8 字节计长；仅支持一个单列主键和一个 BIGINT 自增列；默认值留空表示无默认值（写 NULL 表示默认空值）。"), body_);
+        auto* tip = new QLabel(QStringLiteral("提示：VARCHAR 按字节计长；DECIMAL 精度 1..18；DATE 格式 YYYY-MM-DD；DATETIME 格式 YYYY-MM-DD HH:MM:SS；BLOB 用 X'...' 十六进制。"), body_);
         tip->setProperty("muted", true);
         tip->setWordWrap(true);
         layout->addWidget(tip);
@@ -178,6 +266,9 @@ public:
                     names.insert(n.toLower());
                     primary += c.primary_key;
                     auto_inc += c.auto_increment;
+                    if (c.type == yabhu::DataType::Decimal && c.decimal_scale > c.decimal_precision) {
+                        show_error(QStringLiteral("字段 %1 的 DECIMAL 小数位不能大于总精度。").arg(n)); return;
+                    }
                     if (!c.references_table.empty() && c.references_column.empty()) { show_error(QStringLiteral("请选择有效的外键引用字段。")); return; }
                 }
                 if (primary > 1) { show_error(QStringLiteral("只允许一个单列主键。")); return; }
@@ -205,6 +296,7 @@ private:
         QLineEdit* name;
         QComboBox* type;
         QSpinBox* length;
+        QSpinBox* scale;
         QLineEdit* default_edit;
         QCheckBox* auto_inc;
         QCheckBox* primary;
@@ -230,6 +322,12 @@ private:
                 throw std::runtime_error(utf8(QStringLiteral("字段 %1 的默认值超出长度限制。").arg(q(c.name))));
             return yabhu::Value::string_value(text);
         }
+        if (c.type == yabhu::DataType::Text) return yabhu::Value::text_value(utf8(raw));
+        if (c.type == yabhu::DataType::Json) return yabhu::Value::json_value(utf8(raw));
+        if (c.type == yabhu::DataType::Date) return yabhu::Value::parse_date(utf8(trimmed));
+        if (c.type == yabhu::DataType::DateTime) return yabhu::Value::parse_datetime(utf8(trimmed));
+        if (c.type == yabhu::DataType::Blob) return yabhu::Value::parse_blob_hex(utf8(trimmed));
+        if (c.type == yabhu::DataType::Decimal) return yabhu::Value::parse_decimal(utf8(trimmed), c.decimal_precision, c.decimal_scale);
         if (c.type == yabhu::DataType::Boolean) {
             const auto up = trimmed.toUpper();
             if (up == "TRUE" || up == "1") return yabhu::Value::boolean_value(true);
@@ -256,7 +354,12 @@ private:
             auto& c = spec.column;
             c.name = utf8(f.name->text().trimmed());
             c.type = static_cast<yabhu::DataType>(f.type->currentIndex() + 1);
-            c.varchar_length = f.length->value();
+            if (c.type == yabhu::DataType::Decimal) {
+                c.decimal_precision = static_cast<std::uint8_t>(std::clamp(f.length->value(), 1, 18));
+                c.decimal_scale = static_cast<std::uint8_t>(std::clamp(f.scale->value(), 0, static_cast<int>(c.decimal_precision)));
+            } else {
+                c.varchar_length = f.length->value();
+            }
             c.auto_increment = (c.type == yabhu::DataType::Int) && f.auto_inc->isChecked();
             c.primary_key = f.primary->isChecked();
             c.not_null = c.primary_key || f.required->isChecked();
@@ -274,7 +377,21 @@ private:
         const int type_id = f.type->currentIndex() + 1;
         const bool is_int = (type_id == static_cast<int>(yabhu::DataType::Int));
         const bool is_varchar = (type_id == static_cast<int>(yabhu::DataType::VarChar));
-        f.length->setEnabled(is_varchar);
+        const bool is_decimal = (type_id == static_cast<int>(yabhu::DataType::Decimal));
+
+        if (is_decimal) {
+            f.length->setRange(1, 18);
+            if (f.length->value() > 18 || f.length->value() == 255) f.length->setValue(18);
+            f.length->setEnabled(true);
+            f.scale->setRange(0, 18);
+            f.scale->setEnabled(true);
+        } else {
+            f.length->setRange(1, 2147483647);
+            if (is_varchar && f.length->value() <= 18) f.length->setValue(255);
+            f.length->setEnabled(is_varchar);
+            f.scale->setEnabled(false);
+        }
+
         f.auto_inc->setEnabled(is_int);
         if (!is_int && f.auto_inc->isChecked()) f.auto_inc->setChecked(false);
         f.default_edit->setEnabled(!f.auto_inc->isChecked());
@@ -308,11 +425,14 @@ private:
         f.original_name = spec.original_name;
         f.name = new QLineEdit(q(c.name));
         f.type = new QComboBox;
-        f.type->addItems({"BIGINT", "DOUBLE", "VARCHAR", "BOOLEAN"});
+        f.type->addItems({"BIGINT", "DOUBLE", "VARCHAR", "BOOLEAN", "TEXT", "DECIMAL", "DATE", "DATETIME", "BLOB", "JSON"});
         f.type->setCurrentIndex(static_cast<int>(c.type) - 1);
         f.length = new QSpinBox;
         f.length->setRange(1, 2147483647);
-        f.length->setValue(static_cast<int>(c.varchar_length));
+        f.length->setValue(c.type == yabhu::DataType::Decimal ? static_cast<int>(c.decimal_precision) : static_cast<int>(c.varchar_length));
+        f.scale = new QSpinBox;
+        f.scale->setRange(0, 18);
+        f.scale->setValue(static_cast<int>(c.decimal_scale));
         f.default_edit = new QLineEdit;
         f.default_edit->setPlaceholderText(QStringLiteral("无"));
         if (c.default_value) f.default_edit->setText(q(c.default_value->to_string()));
@@ -331,7 +451,7 @@ private:
         f.ref_column = new QComboBox;
 
         const QList<QWidget*> widgets = {
-            f.name, f.type, f.length, f.default_edit, f.auto_inc,
+            f.name, f.type, f.length, f.scale, f.default_edit, f.auto_inc,
             f.primary, f.required, f.unique, f.ref_table, f.ref_column
         };
         for (int col = 0; col < widgets.size(); ++col) grid_->setCellWidget(r, col, widgets[col]);
@@ -525,7 +645,7 @@ public:
         has_header_->setChecked(true);
         layout->addWidget(has_header_);
 
-        auto* tip = new QLabel(QStringLiteral("说明：空单元格（数值/布尔列）或文本 NULL 将按 NULL 处理；自增列留空/NULL 会自动递增生成。"), body_);
+        auto* tip = new QLabel(QStringLiteral("说明：空单元格（数值/布尔/日期列）或文本 NULL 将按 NULL 处理；自增列留空/NULL 会自动递增生成。"), body_);
         tip->setProperty("muted", true);
         tip->setWordWrap(true);
         layout->addWidget(tip);

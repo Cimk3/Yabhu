@@ -7,7 +7,7 @@
 namespace yabhu::internal {
 namespace {
 
-enum class TokenKind { End, Identifier, Number, String, Symbol };
+enum class TokenKind { End, Identifier, Number, String, Blob, Symbol };
 struct Token { TokenKind kind{TokenKind::End}; std::string text; std::size_t pos{0}; };
 
 class Lexer {
@@ -20,7 +20,18 @@ public:
             if (pos_ >= source_.size()) { tokens.push_back({TokenKind::End, "", pos_}); break; }
             const std::size_t start = pos_;
             const char c = source_[pos_];
-            if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
+            if ((c == 'X' || c == 'x') && pos_ + 1 < source_.size() && source_[pos_ + 1] == '\'') {
+                pos_ += 2;
+                std::string hex;
+                bool closed = false;
+                while (pos_ < source_.size()) {
+                    char ch = source_[pos_++];
+                    if (ch == '\'') { closed = true; break; }
+                    hex += ch;
+                }
+                if (!closed) throw DbError("Unterminated BLOB hex literal", start);
+                tokens.push_back({TokenKind::Blob, hex, start});
+            } else if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
                 ++pos_;
                 while (pos_ < source_.size() && (std::isalnum(static_cast<unsigned char>(source_[pos_])) || source_[pos_] == '_')) ++pos_;
                 tokens.push_back({TokenKind::Identifier, source_.substr(start, pos_ - start), start});
@@ -158,23 +169,55 @@ private:
         }
         if (negative) fail("Expected numeric literal after '-'");
         if (current().kind == TokenKind::String) { const auto s = current().text; ++pos_; return Value::string_value(s); }
+        if (current().kind == TokenKind::Blob) { const auto h = current().text; ++pos_; return Value::parse_blob_hex(h); }
         if (match("NULL")) return Value::null();
         if (match("TRUE")) return Value::boolean_value(true);
         if (match("FALSE")) return Value::boolean_value(false);
         fail("Expected literal value for DEFAULT");
     }
     void parse_column_type(Column& col) {
-        if (match("INT") || match("INTEGER") || match("BIGINT")) col.type = DataType::Int;
-        else if (match("DOUBLE") || match("REAL") || match("FLOAT")) col.type = DataType::Double;
-        else if (match("BOOLEAN") || match("BOOL")) col.type = DataType::Boolean;
-        else if (match("VARCHAR") || match("TEXT")) {
-            col.type = DataType::VarChar; col.varchar_length = 65535;
+        if (match("INT") || match("INTEGER") || match("BIGINT") || match("SMALLINT") || match("TINYINT")) {
+            col.type = DataType::Int;
+        } else if (match("DOUBLE") || match("REAL") || match("FLOAT")) {
+            col.type = DataType::Double;
+        } else if (match("DECIMAL") || match("NUMERIC")) {
+            col.type = DataType::Decimal;
+            col.decimal_precision = 18;
+            col.decimal_scale = 2;
+            if (match_symbol("(")) {
+                const int p = nonnegative_integer();
+                int s = 0;
+                if (match_symbol(",")) s = nonnegative_integer();
+                expect_symbol(")");
+                if (p < 1 || p > 18 || s < 0 || s > p)
+                    fail("DECIMAL precision must be 1..18 and scale 0..precision");
+                col.decimal_precision = static_cast<std::uint8_t>(p);
+                col.decimal_scale = static_cast<std::uint8_t>(s);
+            }
+        } else if (match("BOOLEAN") || match("BOOL")) {
+            col.type = DataType::Boolean;
+        } else if (match("VARCHAR") || match("CHAR")) {
+            col.type = DataType::VarChar;
+            col.varchar_length = 65535;
             if (match_symbol("(")) {
                 col.varchar_length = static_cast<std::size_t>(nonnegative_integer());
                 expect_symbol(")");
                 if (col.varchar_length == 0) fail("VARCHAR length must be positive");
             }
-        } else fail("Expected a supported data type");
+        } else if (match("TEXT")) {
+            col.type = DataType::Text;
+        } else if (match("DATE")) {
+            col.type = DataType::Date;
+        } else if (match("DATETIME") || match("TIMESTAMP")) {
+            col.type = DataType::DateTime;
+        } else if (match("BLOB") || match("BINARY") || match("VARBINARY")) {
+            col.type = DataType::Blob;
+            if (match_symbol("(")) { (void)nonnegative_integer(); expect_symbol(")"); }
+        } else if (match("JSON")) {
+            col.type = DataType::Json;
+        } else {
+            fail("Expected a supported data type");
+        }
     }
     Column parse_column_def() {
         Column col;
@@ -544,6 +587,9 @@ private:
         if (match_symbol("*")) { expr->kind = Expr::Kind::Star; return expr; }
         if (current().kind == TokenKind::String) {
             expr->kind = Expr::Kind::Literal; expr->literal = Value::string_value(current().text); ++pos_; return expr;
+        }
+        if (current().kind == TokenKind::Blob) {
+            expr->kind = Expr::Kind::Literal; expr->literal = Value::parse_blob_hex(current().text); ++pos_; return expr;
         }
         if (current().kind == TokenKind::Number) {
             expr->kind = Expr::Kind::Literal;

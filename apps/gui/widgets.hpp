@@ -2,6 +2,8 @@
 #include "yabhu/yabhu.hpp"
 #include "theme.hpp"
 #include <QtWidgets>
+#include <QDate>
+#include <QDateTime>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -33,8 +35,29 @@ inline QString type_name(yabhu::DataType type) {
         case yabhu::DataType::Double: return "DOUBLE";
         case yabhu::DataType::VarChar: return "VARCHAR";
         case yabhu::DataType::Boolean: return "BOOLEAN";
+        case yabhu::DataType::Text: return "TEXT";
+        case yabhu::DataType::Decimal: return "DECIMAL";
+        case yabhu::DataType::Date: return "DATE";
+        case yabhu::DataType::DateTime: return "DATETIME";
+        case yabhu::DataType::Blob: return "BLOB";
+        case yabhu::DataType::Json: return "JSON";
     }
     return {};
+}
+
+inline QString column_type_display(const yabhu::Column& c) {
+    if (c.type == yabhu::DataType::VarChar) return QString("VARCHAR(%1)").arg(c.varchar_length);
+    if (c.type == yabhu::DataType::Decimal) return QString("DECIMAL(%1,%2)").arg(c.decimal_precision).arg(c.decimal_scale);
+    return type_name(c.type);
+}
+
+inline QString encryption_mode_label(yabhu::EncryptionMode mode) {
+    switch (mode) {
+        case yabhu::EncryptionMode::Plain: return QStringLiteral("明文");
+        case yabhu::EncryptionMode::Hardcoded: return QStringLiteral("内置密钥 AES-256-GCM");
+        case yabhu::EncryptionMode::Password: return QStringLiteral("口令加密 AES-256-GCM");
+    }
+    return QStringLiteral("未知");
 }
 
 inline bool identifier(const QString& s) {
@@ -43,12 +66,18 @@ inline bool identifier(const QString& s) {
 
 inline QString friendly_error(const QString& detail) {
     QString explanation = QStringLiteral("操作未完成，请检查输入后重试。");
-    if (detail.contains("UNIQUE")) explanation = QStringLiteral("唯一值重复，请修改主键或唯一字段。");
+    if (detail.contains("Decryption failed") || detail.contains("password-encrypted") || detail.contains("hardcoded key"))
+        explanation = QStringLiteral("数据库已加密，请点击顶部「加密设置」选择正确的加密方式或输入正确口令。");
+    else if (detail.contains("UNIQUE")) explanation = QStringLiteral("唯一值重复，请修改主键或唯一字段。");
     else if (detail.contains("FOREIGN KEY") || detail.contains("Referenced") || detail.contains("Table does not exist")) explanation = QStringLiteral("表或外键引用不符合要求，请检查引用关系。");
     else if (detail.contains("NOT NULL")) explanation = QStringLiteral("必填字段不能设为 NULL。");
     else if (detail.contains("Record changed") || detail.contains("Record schema")) explanation = QStringLiteral("记录或表结构已变化，请关闭表单、刷新数据后重试。");
     else if (detail.contains("already exists") || detail.contains("Duplicate column")) explanation = QStringLiteral("名称已存在，请使用其他名称。");
     else if (detail.contains("VARCHAR")) explanation = QStringLiteral("文本超出字段允许的 UTF-8 字节长度。");
+    else if (detail.contains("DECIMAL")) explanation = QStringLiteral("定点数格式不正确或超出精度/小数位范围。");
+    else if (detail.contains("DATE") || detail.contains("DATETIME")) explanation = QStringLiteral("日期或时间格式无效（请使用 YYYY-MM-DD 或 YYYY-MM-DD HH:MM:SS）。");
+    else if (detail.contains("JSON")) explanation = QStringLiteral("JSON 格式不合法，请检查语法。");
+    else if (detail.contains("BLOB")) explanation = QStringLiteral("BLOB 十六进制格式无效（需要偶数个 0-9/A-F 字符）。");
     else if (detail.contains("Cannot convert")) explanation = QStringLiteral("已有数据无法转换为目标字段类型，请检查数据或目标类型。");
     else if (detail.contains("AUTO_INCREMENT")) explanation = QStringLiteral("自增列配置不符合要求（仅支持单个 BIGINT 字段且不可同时设默认值）。");
     else if (detail.contains("transaction") || detail.contains("Transaction")) explanation = QStringLiteral("请检查事务状态，必要时先提交或回滚。");
@@ -80,6 +109,7 @@ struct Catalog {
     std::vector<std::string> databases;
     std::string current;
     bool transaction{false};
+    yabhu::EncryptionMode encryption_mode{yabhu::EncryptionMode::Plain};
     std::vector<TableMeta> tables;
 };
 
@@ -195,33 +225,76 @@ public:
         : QWidget(parent), column_(std::move(column)), force_text_(force_text) {
         auto* layout = new QHBoxLayout(this);
         layout->setContentsMargins(0, 0, 0, 0);
-        layout->setSpacing(10);
+        layout->setSpacing(8);
 
         const bool editing_existing = initial.has_value();
         const std::optional<yabhu::Value> effective_initial =
             editing_existing ? initial : (!filter && column_.default_value ? column_.default_value : std::nullopt);
 
         if (force_text_) {
-            number_ = new QLineEdit(this);
-            number_->setPlaceholderText(QStringLiteral("输入包含关键词…"));
-            layout->addWidget(number_, 1);
+            line_ = new QLineEdit(this);
+            line_->setPlaceholderText(QStringLiteral("输入包含关键词…"));
+            layout->addWidget(line_, 1);
         } else if (column_.type == yabhu::DataType::Boolean) {
             boolean_ = new QComboBox(this);
             boolean_->addItems({"TRUE", "FALSE"});
             layout->addWidget(boolean_, 1);
-        } else if (column_.type == yabhu::DataType::VarChar) {
+        } else if (column_.type == yabhu::DataType::VarChar ||
+                   column_.type == yabhu::DataType::Text ||
+                   column_.type == yabhu::DataType::Json) {
             text_ = new QPlainTextEdit(this);
-            text_->setMaximumHeight(filter ? 44 : 68);
+            text_->setMaximumHeight(filter ? 44 : (column_.type == yabhu::DataType::VarChar ? 68 : 96));
             text_->setMinimumHeight(filter ? 32 : 44);
             text_->setTabChangesFocus(true);
-            text_->setPlaceholderText(QStringLiteral("文本内容（最多 %1 字节）").arg(column_.varchar_length));
+            if (column_.type == yabhu::DataType::VarChar)
+                text_->setPlaceholderText(QStringLiteral("文本内容（最多 %1 字节）").arg(column_.varchar_length));
+            else if (column_.type == yabhu::DataType::Text)
+                text_->setPlaceholderText(QStringLiteral("长文本内容"));
+            else
+                text_->setPlaceholderText(QStringLiteral("JSON 文档，例如 {\"key\": \"value\"}"));
             layout->addWidget(text_, 1);
         } else {
-            number_ = new QLineEdit(this);
-            number_->setPlaceholderText(column_.type == yabhu::DataType::Int
-                ? (column_.auto_increment && !editing_existing ? QStringLiteral("留空或勾选自动生成") : QStringLiteral("输入整数，例如 100"))
-                : QStringLiteral("输入数值，例如 85.5"));
-            layout->addWidget(number_, 1);
+            line_ = new QLineEdit(this);
+            if (column_.type == yabhu::DataType::Int)
+                line_->setPlaceholderText(column_.auto_increment && !editing_existing ? QStringLiteral("留空或勾选自动生成") : QStringLiteral("输入整数，例如 100"));
+            else if (column_.type == yabhu::DataType::Double)
+                line_->setPlaceholderText(QStringLiteral("输入浮点数，例如 85.5"));
+            else if (column_.type == yabhu::DataType::Decimal)
+                line_->setPlaceholderText(QStringLiteral("精确小数 DECIMAL(%1,%2)，例如 99.95").arg(column_.decimal_precision).arg(column_.decimal_scale));
+            else if (column_.type == yabhu::DataType::Date)
+                line_->setPlaceholderText(QStringLiteral("YYYY-MM-DD，例如 2026-12-21"));
+            else if (column_.type == yabhu::DataType::DateTime)
+                line_->setPlaceholderText(QStringLiteral("YYYY-MM-DD HH:MM:SS"));
+            else if (column_.type == yabhu::DataType::Blob)
+                line_->setPlaceholderText(QStringLiteral("十六进制，例如 X'48656C6C6F' 或 48656C6C6F"));
+            layout->addWidget(line_, 1);
+
+            if (!filter && column_.type == yabhu::DataType::Date) {
+                helper_btn_ = new QPushButton(QStringLiteral("今天"), this);
+                connect(helper_btn_, &QPushButton::clicked, this, [this] {
+                    if (null_->isChecked()) null_->setChecked(false);
+                    line_->setText(QDate::currentDate().toString("yyyy-MM-dd"));
+                });
+                layout->addWidget(helper_btn_);
+            } else if (!filter && column_.type == yabhu::DataType::DateTime) {
+                helper_btn_ = new QPushButton(QStringLiteral("此刻"), this);
+                connect(helper_btn_, &QPushButton::clicked, this, [this] {
+                    if (null_->isChecked()) null_->setChecked(false);
+                    line_->setText(QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss"));
+                });
+                layout->addWidget(helper_btn_);
+            } else if (!filter && column_.type == yabhu::DataType::Blob) {
+                helper_btn_ = new QPushButton(QStringLiteral("选文件"), this);
+                connect(helper_btn_, &QPushButton::clicked, this, [this] {
+                    const auto path = QFileDialog::getOpenFileName(this, QStringLiteral("选择二进制文件"), QDir::homePath());
+                    if (path.isEmpty()) return;
+                    QFile f(path);
+                    if (!f.open(QIODevice::ReadOnly)) return;
+                    if (null_->isChecked()) null_->setChecked(false);
+                    line_->setText("X'" + QString::fromLatin1(f.readAll().toHex().toUpper()) + "'");
+                });
+                layout->addWidget(helper_btn_);
+            }
         }
 
         const bool auto_gen_mode = !filter && !editing_existing && column_.auto_increment;
@@ -232,17 +305,20 @@ public:
         layout->addWidget(null_);
 
         if (effective_initial && !effective_initial->is_null) {
-            if (force_text_ && number_) number_->setText(q(effective_initial->to_string()));
+            if (force_text_ && line_) line_->setText(q(effective_initial->to_string()));
             else if (text_) text_->setPlainText(q(effective_initial->text));
             else if (boolean_) boolean_->setCurrentIndex(effective_initial->boolean ? 0 : 1);
-            else if (number_) number_->setText(effective_initial->type == yabhu::DataType::Double
-                ? QString::number(effective_initial->floating, 'g', 17)
-                : QString::number(effective_initial->integer));
+            else if (line_) {
+                if (effective_initial->type == yabhu::DataType::Double)
+                    line_->setText(QString::number(effective_initial->floating, 'g', 17));
+                else
+                    line_->setText(q(effective_initial->to_string()));
+            }
         }
 
         connect(null_, &QCheckBox::toggled, this, [this](bool checked) {
             if (text_) text_->setEnabled(!checked);
-            if (number_) number_->setEnabled(!checked);
+            if (line_) line_->setEnabled(!checked);
             if (boolean_) boolean_->setEnabled(!checked);
         });
         null_->setChecked(null_->isEnabled() && (auto_gen_mode || !effective_initial || effective_initial->is_null));
@@ -250,21 +326,33 @@ public:
 
     yabhu::Value value() const {
         if (null_->isChecked()) return yabhu::Value::null(column_.type);
-        if (force_text_ && number_) return yabhu::Value::string_value(utf8(number_->text()));
+        if (force_text_ && line_) return yabhu::Value::string_value(utf8(line_->text()));
         if (text_) {
             const auto value = utf8(text_->toPlainText());
-            if (value.size() > column_.varchar_length) {
-                throw std::runtime_error(utf8(QStringLiteral("字段 %1 超出 %2 字节限制。").arg(q(column_.name)).arg(column_.varchar_length)));
+            if (column_.type == yabhu::DataType::VarChar) {
+                if (value.size() > column_.varchar_length)
+                    throw std::runtime_error(utf8(QStringLiteral("字段 %1 超出 %2 字节限制。").arg(q(column_.name)).arg(column_.varchar_length)));
+                return yabhu::Value::string_value(value);
             }
-            return yabhu::Value::string_value(value);
+            if (column_.type == yabhu::DataType::Json) return yabhu::Value::json_value(value);
+            return yabhu::Value::text_value(value);
         }
         if (boolean_) return yabhu::Value::boolean_value(boolean_->currentIndex() == 0);
+        const QString raw = line_->text().trimmed();
+        if (column_.type == yabhu::DataType::Decimal)
+            return yabhu::Value::parse_decimal(utf8(raw), column_.decimal_precision, column_.decimal_scale);
+        if (column_.type == yabhu::DataType::Date)
+            return yabhu::Value::parse_date(utf8(raw));
+        if (column_.type == yabhu::DataType::DateTime)
+            return yabhu::Value::parse_datetime(utf8(raw));
+        if (column_.type == yabhu::DataType::Blob)
+            return yabhu::Value::parse_blob_hex(utf8(raw));
         bool ok = false;
         if (column_.type == yabhu::DataType::Int) {
-            const auto value = number_->text().trimmed().toLongLong(&ok);
+            const auto value = raw.toLongLong(&ok);
             if (ok) return yabhu::Value::integer_value(value);
         } else {
-            const auto value = number_->text().trimmed().toDouble(&ok);
+            const auto value = raw.toDouble(&ok);
             if (ok && std::isfinite(value)) return yabhu::Value::double_value(value);
         }
         throw std::runtime_error(utf8(QStringLiteral("字段 %1 需要有效的 %2 数值。").arg(q(column_.name), type_name(column_.type))));
@@ -273,9 +361,10 @@ public:
 private:
     yabhu::Column column_;
     bool force_text_{false};
-    QLineEdit* number_{nullptr};
+    QLineEdit* line_{nullptr};
     QPlainTextEdit* text_{nullptr};
     QComboBox* boolean_{nullptr};
+    QPushButton* helper_btn_{nullptr};
     QCheckBox* null_;
 };
 
@@ -289,7 +378,7 @@ public:
         set_header(action_title + QStringLiteral(" · ") + q(table),
                    row ? QStringLiteral("修改当前行各字段的值，带 * 标记为必填字段。")
                        : QStringLiteral("为数据表填写新记录，可空字段可勾选 NULL，自增字段可勾选「自动」。"));
-        resize(680, 500);
+        resize(720, 520);
 
         auto* layout = new QVBoxLayout(body_);
         layout->setContentsMargins(0, 0, 0, 0);
@@ -322,8 +411,7 @@ public:
             name_lbl->setFont(nf);
             name_lbl->setAlignment(Qt::AlignRight);
 
-            QString meta_text = type_name(columns[c].type);
-            if (columns[c].type == yabhu::DataType::VarChar) meta_text += QString("(%1)").arg(columns[c].varchar_length);
+            QString meta_text = column_type_display(columns[c]);
             if (columns[c].primary_key) meta_text += QStringLiteral(" · 主键");
             if (columns[c].auto_increment) meta_text += QStringLiteral(" · 自增");
             if (columns[c].default_value) meta_text += QStringLiteral(" · 默认 ") + q(columns[c].default_value->to_string());
@@ -458,7 +546,6 @@ inline bool write_csv_to_path(const yabhu::QueryResult& result, const QString& p
         if (error_out) *error_out = file.errorString();
         return false;
     }
-    // Write UTF-8 BOM so Microsoft Excel on Windows displays Chinese characters cleanly.
     file.write("\xEF\xBB\xBF", 3);
     QTextStream out(&file);
     out.setEncoding(QStringConverter::Utf8);
@@ -566,11 +653,23 @@ inline std::vector<std::vector<yabhu::Value>> parse_csv_for_columns(
             const auto& col = columns[idx];
             const QString raw_val = src[i];
             const QString trimmed = raw_val.trimmed();
-            if (trimmed.compare("NULL", Qt::CaseInsensitive) == 0 ||
-                (trimmed.isEmpty() && col.type != yabhu::DataType::VarChar)) {
+            const bool text_like = col.type == yabhu::DataType::VarChar || col.type == yabhu::DataType::Text;
+            if (trimmed.compare("NULL", Qt::CaseInsensitive) == 0 || (trimmed.isEmpty() && !text_like)) {
                 values[idx] = yabhu::Value::null(col.type);
             } else if (col.type == yabhu::DataType::VarChar) {
                 values[idx] = yabhu::Value::string_value(utf8(raw_val));
+            } else if (col.type == yabhu::DataType::Text) {
+                values[idx] = yabhu::Value::text_value(utf8(raw_val));
+            } else if (col.type == yabhu::DataType::Json) {
+                values[idx] = yabhu::Value::json_value(utf8(raw_val));
+            } else if (col.type == yabhu::DataType::Decimal) {
+                values[idx] = yabhu::Value::parse_decimal(utf8(trimmed), col.decimal_precision, col.decimal_scale);
+            } else if (col.type == yabhu::DataType::Date) {
+                values[idx] = yabhu::Value::parse_date(utf8(trimmed));
+            } else if (col.type == yabhu::DataType::DateTime) {
+                values[idx] = yabhu::Value::parse_datetime(utf8(trimmed));
+            } else if (col.type == yabhu::DataType::Blob) {
+                values[idx] = yabhu::Value::parse_blob_hex(utf8(trimmed));
             } else if (col.type == yabhu::DataType::Int) {
                 bool ok = false;
                 const auto v = trimmed.toLongLong(&ok);

@@ -1,13 +1,20 @@
 cmake_minimum_required(VERSION 3.22)
-project(Yabhu VERSION 1.0.0 LANGUAGES CXX)
+project(Yabhu VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 option(YABHU_BUILD_GUI "Build the Qt 6 desktop GUI" ON)
+set(YABHU_HARDCODED_KEY "" CACHE STRING "Optional compile-time hardcoded key for EncryptionMode::Hardcoded")
 
-add_library(yabhu_core src/storage.cpp src/sql.cpp src/persistence.cpp src/yabhu.cpp)
+add_library(yabhu_core src/crypto.cpp src/storage.cpp src/sql.cpp src/persistence.cpp src/yabhu.cpp)
 target_include_directories(yabhu_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if(NOT "${YABHU_HARDCODED_KEY}" STREQUAL "")
+  target_compile_definitions(yabhu_core PRIVATE YABHU_HARDCODED_KEY="${YABHU_HARDCODED_KEY}")
+endif()
+if(WIN32)
+  target_link_libraries(yabhu_core PRIVATE bcrypt)
+endif()
 if(MSVC)
   target_compile_options(yabhu_core PRIVATE /W4 /permissive-)
 else()
@@ -38,7 +45,7 @@ if(BUILD_TESTING)
     tests/unit/test_main.cpp
     tests/integration/test_engine.cpp
   )
-  target_include_directories(yabhu_tests PRIVATE tests)
+  target_include_directories(yabhu_tests PRIVATE tests src)
   target_link_libraries(yabhu_tests PRIVATE yabhu_core)
   add_test(NAME yabhu_tests COMMAND yabhu_tests)
 
